@@ -300,10 +300,6 @@ pub enum TrainErr {
 ///
 /// `data` must be exactly the data the spec declares — the caller checks the
 /// hash, which is what makes the contamination check work.
-// Indices are written out rather than iterated: the exact order of every sum and
-// every update is a consensus rule, and it should be obvious in the source which
-// order that is. Iterator sugar would hide it.
-#[allow(clippy::needless_range_loop)]
 pub fn train(data: &Dataset, spec: &NanoSpec, arch_id: u16, hparam_id: u16) -> Result<Weights, TrainErr> {
     let a = arch(arch_id).ok_or(TrainErr::UnknownArch)?;
     let hp = hparams(hparam_id).ok_or(TrainErr::UnknownHParams)?;
@@ -312,6 +308,11 @@ pub fn train(data: &Dataset, spec: &NanoSpec, arch_id: u16, hparam_id: u16) -> R
 
 /// Train with an architecture given directly rather than by id. Consensus always
 /// goes through [`train`]; this exists for experiments on new shapes.
+///
+// Indices are written out rather than iterated: the exact order of every sum and
+// every update is a consensus rule, and it should be obvious in the source which
+// order that is. Iterator sugar would hide it.
+#[allow(clippy::needless_range_loop)]
 pub fn train_explicit(data: &Dataset, spec: &NanoSpec, a: Arch, hp: HParams) -> Result<Weights, TrainErr> {
     if data.rows.is_empty() {
         return Err(TrainErr::EmptyDataset);
