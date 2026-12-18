@@ -118,12 +118,12 @@ impl Dataset {
                 return Err(LoadErr::BadRow(n));
             }
             let mut bits = Vec::new();
-            let hexs = f[1];
-            if !hexs.len().is_multiple_of(2) {
+            let (pairs, rest) = f[1].as_bytes().as_chunks::<2>();
+            if !rest.is_empty() {
                 return Err(LoadErr::BadRow(n));
             }
-            for (byte_i, pair) in hexs.as_bytes().chunks_exact(2).enumerate() {
-                let b = u8::from_str_radix(core::str::from_utf8(pair).map_err(|_| LoadErr::BadRow(n))?, 16)
+            for (byte_i, pair) in pairs.iter().enumerate() {
+                let b = u8::from_str_radix(core::str::from_utf8(pair.as_slice()).map_err(|_| LoadErr::BadRow(n))?, 16)
                     .map_err(|_| LoadErr::BadRow(n))?;
                 for k in 0..8u32 {
                     if b & (0x80 >> k) != 0 {

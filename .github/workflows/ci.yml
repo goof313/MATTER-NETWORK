@@ -10,3 +10,10 @@ jobs:
           components: clippy, rustfmt
       - run: cargo test --release
       - run: cargo clippy --release --all-targets -- -D warnings
+      # Proof of Training depends on training being bit-identical everywhere, so
+      # prove it here too: a debug build must agree with the release build.
+      - name: Training is identical across optimisation levels
+        run: |
+          cargo run --release --quiet --bin matter-train vectors > /tmp/rel.txt
+          cargo run --quiet --bin matter-train vectors > /tmp/dbg.txt
+          diff /tmp/rel.txt /tmp/dbg.txt && echo "bit-identical"
