@@ -3,6 +3,7 @@
 //!
 //!   cargo run --release --bin matter-vectors
 
+use matter_core::block::{next_difficulty, pot_seed, target_from_difficulty};
 use matter_core::codec::Canonical;
 use matter_core::hash::{hex, tagged};
 use matter_core::keys::SecretKey;
@@ -68,10 +69,9 @@ fn main() {
         miner: SecretKey::from_seed(seed("alice")).address(),
         predictions: (0..16i32).map(|i| (i * 37 % 16) * 1000).collect(),
         weights_hash: seed("weights-0"),
-        salt: seed("salt-0"),
     };
     println!("finding id {}", hex(&finding.id()));
-    println!("finding commitment {}", hex(&finding.commitment()));
+    println!("finding claim_key {}", hex(&finding.claim_key()));
 
     // Scoring
     let truth: Vec<i32> = (0..16).collect();
@@ -97,6 +97,22 @@ fn main() {
     );
     let (pay, roll) = payouts(1_000_000, &ranked, 400_000);
     println!("payouts {pay:?} rollover {roll}");
+
+    // Proof of training
+    let miner = SecretKey::from_seed(seed("alice")).address();
+    let prev = seed("prev-block");
+    for nonce in [0u64, 1, 4_294_967_296] {
+        println!("pot seed nonce {nonce} {}", hex(&pot_seed(&prev, &miner, nonce, &task.id())));
+    }
+    for d in [1u64, 1_000, 1_000_000, 1u64 << 40] {
+        println!("target difficulty {d} {}", hex(&target_from_difficulty(d)));
+    }
+    let steady: Vec<(u64, u64)> = (0..90).map(|_| (60u64, 1_000_000u64)).collect();
+    let fast: Vec<(u64, u64)> = (0..90).map(|_| (30u64, 1_000_000u64)).collect();
+    let slow: Vec<(u64, u64)> = (0..90).map(|_| (120u64, 1_000_000u64)).collect();
+    println!("difficulty steady {}", next_difficulty(&steady));
+    println!("difficulty fast {}", next_difficulty(&fast));
+    println!("difficulty slow {}", next_difficulty(&slow));
 
     // Emission
     for h in [0u64, 1, 525_600, params::HALF_LIFE_BLOCKS, params::HALF_LIFE_BLOCKS * 8] {

@@ -1,5 +1,7 @@
+use matter_core::block::{check_pot, next_difficulty, pot_seed, target_from_difficulty, BlockErr, BlockHeader};
 use matter_core::challenge::{required_stake, settle, Outcome, Rerun};
 use matter_core::codec::{Canonical, DecErr};
+use matter_core::hash::Hash32;
 use matter_core::hash::{hex, tagged};
 use matter_core::keys::{Address, KeyErr, SecretKey};
 use matter_core::params;
@@ -121,40 +123,153 @@ fn a_swarm_of_nanos_is_small() {
     const { assert!(7_000 * NanoSpec::WIRE_LEN < 1_000_000, "swarm must stay under 1 MB") };
 }
 
-// ---------------------------------------------------------------- commitments
+// ---------------------------------------------------------------- nano claims
 
 #[test]
-fn commitment_binds_the_finding_and_hides_it() {
+fn a_nano_is_claimed_by_its_seed() {
     let target = demo_target();
     let task = demo_task(&target);
-    let f = Finding {
+    let mk = |s: [u8; 32], miner: Address| Finding {
         nano: NanoSpec {
             task_id: task.id(),
-            seed: seed("nano-0"),
+            seed: s,
             arch_id: 1,
             hparam_id: 7,
             data_hash: task.dataset_hash,
             code_version: 1,
         },
-        miner: SecretKey::from_seed(seed("alice")).address(),
+        miner,
         predictions: vec![1, 2, 3, 4],
         weights_hash: seed("w"),
-        salt: seed("salt"),
     };
-    let c = f.commitment();
-    assert!(f.opens(&c));
-    // Changing any revealed part breaks the commitment.
-    let mut g = f.clone();
-    g.predictions[2] = 99;
-    assert!(!g.opens(&c));
-    let mut h = f.clone();
-    h.weights_hash = seed("other");
-    assert!(!h.opens(&c));
-    // Two miners with the same predictions but different salts commit differently,
-    // so a commitment leaks nothing before the reveal.
-    let mut i = f.clone();
-    i.salt = seed("salt-2");
-    assert_ne!(i.commitment(), c);
+    let alice = SecretKey::from_seed(seed("alice")).address();
+    let bob = SecretKey::from_seed(seed("bob")).address();
+    let a = mk(seed("nano-0"), alice);
+
+    // The claim is the seed, not the miner: a thief re-submitting someone's seed
+    // collides with the original and is rejected. This is why no commit-reveal
+    // phase is needed.
+    assert_eq!(a.claim_key(), mk(seed("nano-0"), bob).claim_key());
+    assert_ne!(a.claim_key(), mk(seed("nano-1"), alice).claim_key());
+
+    // The same seed under a different task is a different claim.
+    let mut other = a.clone();
+    other.nano.task_id = seed("other-task");
+    assert_ne!(a.claim_key(), other.claim_key());
+
+    // Predictions are bound into the finding's id, so swapping in a rival's
+    // numbers changes the record and the re-run exposes it.
+    let mut forged = a.clone();
+    forged.predictions = vec![9, 9, 9, 9];
+    assert_ne!(a.id(), forged.id());
+}
+
+// ---------------------------------------------------------------- proof of training
+
+fn demo_header(task_id: Hash32, miner: Address, nonce: u64, prev: Hash32, w: Hash32, target: Hash32) -> BlockHeader {
+    BlockHeader {
+        version: 1,
+        prev,
+        height: 7,
+        time_unix: 1_767_225_600,
+        epoch: 1,
+        task_id,
+        miner,
+        nonce,
+        nano: NanoSpec {
+            task_id,
+            seed: pot_seed(&prev, &miner, nonce, &task_id),
+            arch_id: 1,
+            hparam_id: 0,
+            data_hash: seed("kras-data"),
+            code_version: 1,
+        },
+        weights_hash: w,
+        tx_root: seed("txs"),
+        swarm_root: seed("swarm"),
+        target,
+    }
+}
+
+#[test]
+fn pot_seed_is_bound_to_the_previous_block_and_the_miner() {
+    let (task, prev) = (seed("task"), seed("prev"));
+    let alice = SecretKey::from_seed(seed("alice")).address();
+    let bob = SecretKey::from_seed(seed("bob")).address();
+    let base = pot_seed(&prev, &alice, 0, &task);
+    // Every input changes the seed, so nothing can be pre-computed and two
+    // miners never duplicate each other's attempts.
+    assert_ne!(base, pot_seed(&seed("prev2"), &alice, 0, &task));
+    assert_ne!(base, pot_seed(&prev, &bob, 0, &task));
+    assert_ne!(base, pot_seed(&prev, &alice, 1, &task));
+    assert_ne!(base, pot_seed(&prev, &alice, 0, &seed("task2")));
+    assert_eq!(base, pot_seed(&prev, &alice, 0, &task));
+}
+
+#[test]
+fn block_is_valid_only_if_its_nano_really_was_trained() {
+    let task = seed("task");
+    let prev = seed("prev");
+    let alice = SecretKey::from_seed(seed("alice")).address();
+    let easy = target_from_difficulty(1);
+    let w = seed("weights");
+    let h = demo_header(task, alice, 3, prev, w, easy);
+
+    // The honest case: the verifier re-trained the nano and got the same weights.
+    assert_eq!(check_pot(&h, &w, &easy), Ok(()));
+
+    // Claiming weights you did not produce fails as soon as anyone re-trains.
+    assert_eq!(check_pot(&h, &seed("other"), &easy), Err(BlockErr::WeightsMismatch));
+
+    // A seed the miner chose freely, rather than the one the chain forces.
+    let mut free = h.clone();
+    free.nano.seed = seed("my-favourite-seed");
+    assert_eq!(check_pot(&free, &w, &easy), Err(BlockErr::SeedNotBound));
+
+    // Training against a different task than the block claims.
+    let mut wrong = h.clone();
+    wrong.nano.task_id = seed("task2");
+    assert_eq!(check_pot(&wrong, &w, &easy), Err(BlockErr::WrongTask));
+
+    // Setting your own easy target.
+    let hard = target_from_difficulty(1 << 32);
+    assert_eq!(check_pot(&h, &w, &hard), Err(BlockErr::WrongTarget));
+
+    // Honest target, but the weights did not land under it.
+    let h2 = demo_header(task, alice, 3, prev, [0xff; 32], hard);
+    let mut h2 = h2.clone();
+    h2.target = hard;
+    assert_eq!(check_pot(&h2, &[0xff; 32], &hard), Err(BlockErr::AboveTarget));
+}
+
+#[test]
+fn difficulty_target_conversion_is_monotone() {
+    assert_eq!(target_from_difficulty(1), [0xff; 32]);
+    // Harder difficulty means a smaller target, always.
+    let mut prev = target_from_difficulty(1);
+    for d in [2u64, 10, 1_000, 1_000_000, 1 << 32, 1 << 40] {
+        let t = target_from_difficulty(d);
+        assert!(t < prev, "target must shrink as difficulty rises (d={d})");
+        prev = t;
+    }
+    // Difficulty 2^40 leaves exactly 40 leading zero bits.
+    assert_eq!(&target_from_difficulty(1 << 40)[..5], &[0u8; 5]);
+    assert_eq!(target_from_difficulty(0), target_from_difficulty(1), "zero is clamped, not a panic");
+}
+
+#[test]
+fn difficulty_tracks_how_fast_blocks_arrive() {
+    let at = |solve: u64| -> Vec<(u64, u64)> { (0..90).map(|_| (solve, 1_000_000u64)).collect() };
+    assert_eq!(next_difficulty(&at(60)), 1_000_000, "on target: unchanged");
+    assert_eq!(next_difficulty(&at(30)), 2_000_000, "twice as fast: twice as hard");
+    assert_eq!(next_difficulty(&at(120)), 500_000, "half as fast: half as hard");
+    assert_eq!(next_difficulty(&[]), 1, "no history is not a panic");
+
+    // A lying timestamp is clamped, so one bad block cannot crash the difficulty.
+    let mut liar = at(60);
+    liar[89] = (10_000_000, 1_000_000);
+    let moved = next_difficulty(&liar);
+    assert!(moved > 100_000, "one false timestamp must not collapse difficulty: {moved}");
 }
 
 // ---------------------------------------------------------------- scoring
@@ -321,10 +436,11 @@ fn emission_decays_smoothly_to_a_tail() {
 
 #[test]
 fn epoch_phases_are_ordered() {
-    let (train, reveal, epoch) = (params::TRAIN_END, params::REVEAL_END, params::EPOCH_BLOCKS);
-    assert!(train < reveal, "training must close before the reveal");
-    assert!(reveal < epoch, "scoring must happen inside the epoch");
+    let (submit, epoch) = (params::SUBMIT_END, params::EPOCH_BLOCKS);
+    assert!(submit < epoch, "scoring must happen inside the epoch");
     assert_eq!(epoch * params::BLOCK_SECONDS, 6 * 3600, "an epoch is six hours");
+    // A block's swarm must stay small enough to record every one of them.
+    assert!(params::MAX_SWARM_PER_BLOCK as usize * NanoSpec::WIRE_LEN < 1_000_000);
 }
 
 // ---------------------------------------------------------------- vectors

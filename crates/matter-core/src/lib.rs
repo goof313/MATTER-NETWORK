@@ -13,8 +13,13 @@
 //! * **Canonical bytes.** Every value has exactly one encoding, and its
 //!   identifier is a domain-tagged hash of those bytes.
 //!
+//! Consensus is **Proof of Training**: a block is a nano whose trained weights
+//! hash below the target. The same determinism that lets a node re-score a
+//! finding is what lets it re-train a block's nano and check the proof.
+//!
 //! See `SPEC.md` in the repository root for the design these types implement.
 
+pub mod block;
 pub mod challenge;
 pub mod codec;
 pub mod hash;
@@ -23,11 +28,12 @@ pub mod safety;
 pub mod score;
 pub mod types;
 
+pub use block::{check_pot, next_difficulty, pot_seed, target_from_difficulty, BlockHeader, Difficulty};
 pub use codec::Canonical;
 pub use hash::{hex, tagged, Hash32};
 pub use keys::{Address, PublicKey, SecretKey, Signature};
 pub use score::{rank_findings, spearman_scaled, Scored, SCORE_SCALE};
-pub use types::{BookPage, Commitment, Finding, Holdout, Label, NanoSpec, Target, TargetClass, Task};
+pub use types::{BookPage, Finding, Holdout, Label, NanoSpec, Target, TargetClass, Task};
 
 /// Chain parameters fixed at genesis. See SPEC.md §5.
 pub mod params {
@@ -35,10 +41,10 @@ pub mod params {
     pub const BLOCK_SECONDS: u64 = 60;
     /// Blocks in one task epoch (6 hours).
     pub const EPOCH_BLOCKS: u64 = 360;
-    /// Training phase ends this many blocks into the epoch.
-    pub const TRAIN_END: u64 = 300;
-    /// Reveal phase ends here; scoring happens at this block.
-    pub const REVEAL_END: u64 = 330;
+    /// Nanos are accepted into the epoch up to this block; scoring happens here.
+    pub const SUBMIT_END: u64 = 330;
+    /// The most nano specs one block may carry as its swarm.
+    pub const MAX_SWARM_PER_BLOCK: u32 = 7_000;
     /// Smallest unit of MATTER; 1 MATTER = 1e8 quanta.
     pub const QUANTA_PER_MATTER: u64 = 100_000_000;
     /// Initial emission per block, in quanta (50 MATTER).
@@ -55,7 +61,7 @@ pub mod params {
     pub const CHALLENGE_BLOCKS: u64 = 30 * 24 * 60;
 
     const _: () = assert!(MINER_SHARE_BPS + TASK_SHARE_BPS == 10_000);
-    const _: () = assert!(TRAIN_END < REVEAL_END && REVEAL_END < EPOCH_BLOCKS);
+    const _: () = assert!(SUBMIT_END < EPOCH_BLOCKS);
 
     /// Emission at a given height: a smooth halving, never a cliff, plus the tail.
     pub fn block_emission(height: u64) -> u64 {

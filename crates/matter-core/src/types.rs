@@ -167,43 +167,24 @@ pub struct Finding {
     pub predictions: Vec<i32>,
     /// Hash of the trained int8 weights.
     pub weights_hash: Hash32,
-    /// Revealed in the reveal phase; makes the commitment hiding.
-    pub salt: [u8; 32],
 }
 
 impl Canonical for Finding {
     const TAG: &'static str = "MATTER/FINDING";
     fn encode_into(&self, e: &mut Enc) {
         self.nano.encode_into(e);
-        e.fixed(&self.miner.0).i32s(&self.predictions).fixed(&self.weights_hash).fixed(&self.salt);
+        e.fixed(&self.miner.0).i32s(&self.predictions).fixed(&self.weights_hash);
     }
 }
 
 impl Finding {
-    /// What the miner publishes during training: binding but hiding, so nobody
-    /// can copy a rival's answers before the reveal.
-    pub fn commitment(&self) -> Hash32 {
-        crate::hash::tagged("MATTER/COMMIT", &[&self.encode()])
-    }
-
-    /// True if this finding opens the given commitment.
-    pub fn opens(&self, commitment: &Hash32) -> bool {
-        &self.commitment() == commitment
-    }
-}
-
-/// What a commitment looks like on chain during the training phase.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Commitment {
-    pub task_id: Hash32,
-    pub miner: Address,
-    pub commitment: Hash32,
-}
-
-impl Canonical for Commitment {
-    const TAG: &'static str = "MATTER/COMMITMENT";
-    fn encode_into(&self, e: &mut Enc) {
-        e.fixed(&self.task_id).fixed(&self.miner.0).fixed(&self.commitment);
+    /// A nano is identified by its seed within a task, and the chain rejects a
+    /// second submission of the same one. That is why findings need no
+    /// commit-reveal: there is nothing to steal. Copying a rival's predictions
+    /// under your own seed is caught by the re-run, and re-using their seed is
+    /// caught here.
+    pub fn claim_key(&self) -> Hash32 {
+        crate::hash::tagged("MATTER/CLAIM", &[&self.nano.task_id, &self.nano.seed])
     }
 }
 

@@ -1,0 +1,153 @@
+//! Proof of Training: the block layer.
+//!
+//! A block is found by training a nano whose seed is bound to the previous
+//! block, and whose trained weights happen to hash below the current target.
+//! Finding one takes thousands of trainings; proving it took exactly one, which
+//! is why any node on an ordinary CPU can check the whole chain.
+
+use crate::codec::{Canonical, Enc};
+use crate::hash::{tagged, Hash32};
+use crate::keys::Address;
+use crate::types::NanoSpec;
+
+/// The hash of a trained nano's weights — the thing that must fall under target.
+pub fn weights_hash(weights: &[u8]) -> Hash32 {
+    tagged("MATTER/WEIGHTS", &[weights])
+}
+
+/// The seed a miner must train from. Bound to the previous block, so no work can
+/// be carried over when a new block arrives, and bound to the miner, so two
+/// miners never duplicate each other's attempts.
+pub fn pot_seed(prev: &Hash32, miner: &Address, nonce: u64, task_id: &Hash32) -> [u8; 32] {
+    tagged("MATTER/POT", &[prev, &miner.0, &nonce.to_be_bytes(), task_id])
+}
+
+/// Big-endian 256-bit comparison: `hash <= target`.
+pub fn meets_target(hash: &Hash32, target: &Hash32) -> bool {
+    hash <= target
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BlockHeader {
+    pub version: u16,
+    pub prev: Hash32,
+    pub height: u64,
+    pub time_unix: u64,
+    pub epoch: u64,
+    /// The task this block trained against.
+    pub task_id: Hash32,
+    pub miner: Address,
+    pub nonce: u64,
+    /// The winning nano. Its seed must equal `pot_seed(..)`.
+    pub nano: NanoSpec,
+    /// Hash of that nano's trained weights: the proof of work.
+    pub weights_hash: Hash32,
+    /// Merkle root of this block's transactions.
+    pub tx_root: Hash32,
+    /// Merkle root of the swarm specs this block carries.
+    pub swarm_root: Hash32,
+    /// Difficulty target this block had to beat.
+    pub target: Hash32,
+}
+
+impl Canonical for BlockHeader {
+    const TAG: &'static str = "MATTER/BLOCK";
+    fn encode_into(&self, e: &mut Enc) {
+        e.u16(self.version).fixed(&self.prev).u64(self.height).u64(self.time_unix).u64(self.epoch);
+        e.fixed(&self.task_id).fixed(&self.miner.0).u64(self.nonce);
+        self.nano.encode_into(e);
+        e.fixed(&self.weights_hash).fixed(&self.tx_root).fixed(&self.swarm_root).fixed(&self.target);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BlockErr {
+    /// The nano's seed is not the one this block's position forces.
+    SeedNotBound,
+    /// The nano was trained against a different task than the block claims.
+    WrongTask,
+    /// Re-training produced different weights: the proof is forged or corrupt.
+    WeightsMismatch,
+    /// The weights hash does not meet the difficulty target.
+    AboveTarget,
+    /// The target does not match what the chain's retarget rule requires.
+    WrongTarget,
+}
+
+/// Check a block's proof of training. `recomputed` is the weights hash a verifier
+/// got by re-training the header's nano itself — the one expensive step, and it
+/// costs one nano, not the thousands the miner performed.
+pub fn check_pot(h: &BlockHeader, recomputed: &Hash32, required_target: &Hash32) -> Result<(), BlockErr> {
+    if h.nano.seed != pot_seed(&h.prev, &h.miner, h.nonce, &h.task_id) {
+        return Err(BlockErr::SeedNotBound);
+    }
+    if h.nano.task_id != h.task_id {
+        return Err(BlockErr::WrongTask);
+    }
+    if &h.target != required_target {
+        return Err(BlockErr::WrongTarget);
+    }
+    if recomputed != &h.weights_hash {
+        return Err(BlockErr::WeightsMismatch);
+    }
+    if !meets_target(&h.weights_hash, &h.target) {
+        return Err(BlockErr::AboveTarget);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- difficulty
+
+/// Difficulty is the expected number of nano trainings per block. It is the
+/// network's security measured in science performed.
+pub type Difficulty = u64;
+
+pub const MIN_DIFFICULTY: Difficulty = 1;
+/// Blocks averaged by the retarget rule.
+pub const LWMA_WINDOW: usize = 90;
+/// Seconds between blocks the retarget aims for.
+pub const TARGET_SPACING: u64 = 60;
+
+/// `floor((2^256 - 1) / difficulty)` as 32 big-endian bytes.
+pub fn target_from_difficulty(d: Difficulty) -> Hash32 {
+    let d = d.max(MIN_DIFFICULTY) as u128;
+    let mut q = [0u64; 4];
+    let mut rem: u128 = 0;
+    for (i, slot) in q.iter_mut().enumerate() {
+        let _ = i;
+        let cur = (rem << 64) | u64::MAX as u128;
+        *slot = (cur / d) as u64;
+        rem = cur % d;
+    }
+    let mut out = [0u8; 32];
+    for (i, limb) in q.iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&limb.to_be_bytes());
+    }
+    out
+}
+
+/// LWMA-1 retarget (the rule Monero-family chains use): recent blocks weigh more,
+/// so the chain recovers quickly when hash — here, training — comes or goes.
+///
+/// `recent` is the most recent `LWMA_WINDOW` blocks as (solve_seconds, difficulty),
+/// oldest first. Solve times are clamped so one lying timestamp cannot move the
+/// difficulty far.
+pub fn next_difficulty(recent: &[(u64, Difficulty)]) -> Difficulty {
+    if recent.is_empty() {
+        return MIN_DIFFICULTY;
+    }
+    let n = recent.len() as u128;
+    let max_solve = 6 * TARGET_SPACING;
+    let mut weighted: u128 = 0;
+    let mut sum_d: u128 = 0;
+    for (i, (solve, d)) in recent.iter().enumerate() {
+        let s = (*solve).clamp(1, max_solve) as u128;
+        weighted += s * (i as u128 + 1);
+        sum_d += (*d).max(MIN_DIFFICULTY) as u128;
+    }
+    // next = avg_difficulty * (N(N+1)/2 * T) / Σ(solve_i * i)
+    let avg_d = sum_d / n;
+    let ideal = n * (n + 1) / 2 * TARGET_SPACING as u128;
+    let next = avg_d.saturating_mul(ideal) / weighted.max(1);
+    next.clamp(MIN_DIFFICULTY as u128, u64::MAX as u128) as u64
+}
