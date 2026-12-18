@@ -1,0 +1,12 @@
+[package]
+name = "matter-node"
+description = "Matter Network node: chain state, storage, and the rules that decide what the chain accepts."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+matter-core = { path = "../matter-core" }
+matter-train = { path = "../matter-train" }
+redb = "5.0"

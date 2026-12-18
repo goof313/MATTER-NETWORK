@@ -60,6 +60,30 @@ impl Canonical for BlockHeader {
     }
 }
 
+impl BlockHeader {
+    pub fn decode(b: &[u8]) -> Result<Self, crate::codec::DecErr> {
+        use crate::codec::Dec;
+        let mut d = Dec::new(b);
+        let h = BlockHeader {
+            version: d.u16()?,
+            prev: d.hash32()?,
+            height: d.u64()?,
+            time_unix: d.u64()?,
+            epoch: d.u64()?,
+            task_id: d.hash32()?,
+            miner: Address(d.hash32()?),
+            nonce: d.u64()?,
+            nano: NanoSpec::decode_from(&mut d)?,
+            weights_hash: d.hash32()?,
+            tx_root: d.hash32()?,
+            swarm_root: d.hash32()?,
+            target: d.hash32()?,
+        };
+        d.end()?;
+        Ok(h)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BlockErr {
     /// The nano's seed is not the one this block's position forces.

@@ -29,7 +29,7 @@ fn demo_task(train: &Dataset, cutoff: u64, proposer: Address) -> Task {
         target_id: seed("target"),
         dataset_hash: train.hash(),
         dataset_url: "https://matter.example/datasets/demo-v1".into(),
-        holdout: Holdout::BackDated { cutoff_unix: cutoff },
+        holdout: Holdout::BackDated { cutoff_unix: cutoff, scored_commitment: seed("holdout") },
         scoring_rule: RULE_SPEARMAN_TOPK,
         topk: 20,
         baseline: 50_000,

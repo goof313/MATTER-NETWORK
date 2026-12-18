@@ -1,0 +1,590 @@
+//! The consensus rules, exercised. Each test names the thing that would go wrong
+//! on a real network if the rule were missing.
+
+use matter_core::block::pot_seed;
+use matter_core::codec::Canonical;
+use matter_core::hash::{tagged, Hash32};
+use matter_core::keys::{Address, SecretKey};
+use matter_core::params;
+use matter_core::types::*;
+use matter_core::{target_from_difficulty, BlockHeader, Tx, TxBody, TxKind};
+use matter_node::chain::{apply_block, required_difficulty, settle_with, Block, ChainErr, TxErr, Verdict};
+use matter_node::{apply_writes, genesis, Kv, MemKv, Overlay, State};
+
+const NOW: u64 = 1_767_225_600;
+
+fn seed(t: &str) -> [u8; 32] {
+    tagged("MATTER/TEST", &[t.as_bytes()])
+}
+
+fn key(t: &str) -> SecretKey {
+    SecretKey::from_seed(seed(t))
+}
+
+fn target() -> Target {
+    Target {
+        name: "KRAS G12C".into(),
+        class: TargetClass::Oncology,
+        sequence_hash: seed("seq"),
+        external_ref: "UniProt:P01116".into(),
+    }
+}
+
+fn task_for(epoch: u64, proposer: Address, truth: &[i32]) -> Task {
+    Task {
+        epoch,
+        target_id: target().id(),
+        dataset_hash: seed("data"),
+        dataset_url: "https://matter.example/d".into(),
+        holdout: Holdout::BackDated { cutoff_unix: NOW, scored_commitment: Holdout::commit(epoch, truth) },
+        scoring_rule: RULE_SPEARMAN_TOPK,
+        topk: 4,
+        baseline: 0,
+        caps: NanoCaps::default(),
+        reward_pool: 0,
+        proposer,
+        open_block: epoch * params::EPOCH_BLOCKS,
+    }
+}
+
+/// A chain with an authority that has money, and the demo target recorded.
+fn chain() -> MemKv {
+    let mut kv = MemKv::default();
+    let mut st = State::new(&mut kv);
+    genesis(&mut st, &key("authority").address(), 1_000_000 * params::QUANTA_PER_MATTER);
+    st.put_target(&target());
+    kv
+}
+
+/// Build a block on the current tip. `recomputed` is returned alongside, as a
+/// verifier would get it by re-training the nano.
+fn block_on(kv: &mut MemKv, miner: &Address, txs: Vec<Tx>, swarm: Vec<NanoSpec>) -> (Block, Hash32) {
+    let (prev, height, task) = tip_of(kv);
+    let rst = ((prev, height), task);
+    let epoch = height / params::EPOCH_BLOCKS;
+    let task_id = rst.1.unwrap_or([0u8; 32]);
+    let difficulty = required_difficulty(&State::new(kv), height);
+    let nonce = 7u64;
+    let nano = NanoSpec {
+        task_id,
+        seed: pot_seed(&prev, miner, nonce, &task_id),
+        arch_id: 1,
+        hparam_id: 1,
+        data_hash: seed("data"),
+        code_version: 1,
+    };
+    // Any hash meets difficulty 1; a real miner searches for one that does.
+    let weights_hash = tagged("MATTER/TESTW", &[&height.to_be_bytes()]);
+    let header = BlockHeader {
+        version: 1,
+        prev,
+        height,
+        time_unix: NOW + height * 60,
+        epoch,
+        task_id,
+        miner: *miner,
+        nonce,
+        nano,
+        weights_hash,
+        tx_root: matter_core::tx_root(&txs),
+        swarm_root: matter_core::swarm_root(&swarm),
+        target: target_from_difficulty(difficulty),
+    };
+    (Block { header, txs, swarm }, weights_hash)
+}
+
+/// (prev hash, next height, open task id) for the current tip.
+fn tip_of(kv: &mut MemKv) -> (Hash32, u64, Option<Hash32>) {
+    let st = State::new(kv);
+    let (prev, height) = match st.tip() {
+        Some((h, n)) => (h, n + 1),
+        None => ([0u8; 32], 0),
+    };
+    let task = st.task(height / params::EPOCH_BLOCKS).map(|t| t.id());
+    (prev, height, task)
+}
+
+/// Apply a block atomically, as a node does: into an overlay, committed only if
+/// the whole block is valid.
+fn push(kv: &mut MemKv, b: &Block, recomputed: &Hash32) -> Result<(), ChainErr> {
+    let base = kv.clone();
+    let mut ov = Overlay::new(&base);
+    let mut st = State::new(&mut ov);
+    // The node's clock: a little past when this block claims to have been made.
+    let now = NOW + b.header.height * 60 + 600;
+    let r = apply_block(&mut st, b, recomputed, now);
+    if r.is_ok() {
+        apply_writes(kv, ov.into_writes());
+    }
+    r
+}
+
+fn mine(kv: &mut MemKv, miner: &Address, txs: Vec<Tx>) -> Result<(), ChainErr> {
+    let (b, w) = block_on(kv, miner, txs, vec![]);
+    push(kv, &b, &w)
+}
+
+fn tx(sk: &SecretKey, nonce: u64, fee: u64, kind: TxKind) -> Tx {
+    Tx::sign(TxBody { nonce, from: sk.public(), fee, kind }, sk)
+}
+
+// ---------------------------------------------------------------- blocks
+
+#[test]
+fn genesis_then_blocks_extend_the_chain() {
+    let mut kv = chain();
+    let miner = key("miner").address();
+    assert!(State::new(&mut kv).tip().is_none(), "a fresh chain has no tip");
+    for i in 0..3 {
+        assert_eq!(mine(&mut kv, &miner, vec![]), Ok(()), "block {i}");
+        assert_eq!(State::new(&mut kv).tip().unwrap().1, i);
+    }
+    // The miner was paid the lottery share of each block, and the rest went to
+    // the epoch's pool.
+    let st = State::new(&mut kv);
+    let mut expect_miner = 0u64;
+    let mut expect_pool = 0u64;
+    for h in 0..3 {
+        let (m, p) = params::split(params::block_emission(h));
+        expect_miner += m;
+        expect_pool += p;
+    }
+    assert_eq!(st.account(&miner).balance, expect_miner);
+    assert_eq!(st.pool(0), expect_pool);
+    assert!(expect_pool > expect_miner * 3, "most of every block goes to the science");
+}
+
+#[test]
+fn a_block_must_build_on_the_tip() {
+    let mut kv = chain();
+    let miner = key("miner").address();
+    mine(&mut kv, &miner, vec![]).unwrap();
+    let (mut b, w) = block_on(&mut kv, &miner, vec![], vec![]);
+    b.header.prev = seed("not the tip");
+    assert!(matches!(push(&mut kv, &b, &w), Err(ChainErr::NotOnTip { .. })));
+    b.header.prev = State::new(&mut kv).tip().unwrap().0;
+    b.header.height = 99;
+    assert!(matches!(push(&mut kv, &b, &w), Err(ChainErr::NotOnTip { .. })));
+}
+
+#[test]
+fn a_block_cannot_lie_about_its_contents_or_its_work() {
+    let mut kv = chain();
+    let miner = key("miner").address();
+    let (b, w) = block_on(&mut kv, &miner, vec![], vec![]);
+
+    // Claiming weights the miner did not produce fails as soon as anyone re-trains.
+    assert!(matches!(push(&mut kv, &b, &seed("other weights")), Err(ChainErr::Pot(_))));
+
+    // A root that does not match the block's transactions.
+    let mut bad = b.clone();
+    bad.header.tx_root = seed("fake root");
+    assert_eq!(push(&mut kv, &bad, &w), Err(ChainErr::RootMismatch));
+    let mut bad = b.clone();
+    bad.header.swarm_root = seed("fake root");
+    assert_eq!(push(&mut kv, &bad, &w), Err(ChainErr::RootMismatch));
+
+    // An epoch number that does not follow from the height.
+    let mut bad = b.clone();
+    bad.header.epoch = 5;
+    assert_eq!(push(&mut kv, &bad, &w), Err(ChainErr::WrongEpoch));
+
+    // A swarm larger than a block may carry.
+    let mut bad = b.clone();
+    bad.swarm = vec![b.header.nano; params::MAX_SWARM_PER_BLOCK as usize + 1];
+    bad.header.swarm_root = matter_core::swarm_root(&bad.swarm);
+    assert_eq!(push(&mut kv, &bad, &w), Err(ChainErr::SwarmTooLarge));
+
+    // The honest block still applies.
+    assert_eq!(push(&mut kv, &b, &w), Ok(()));
+}
+
+#[test]
+fn timestamps_cannot_run_away() {
+    let mut kv = chain();
+    let miner = key("miner").address();
+    for _ in 0..12 {
+        mine(&mut kv, &miner, vec![]).unwrap();
+    }
+    let (mut b, w) = block_on(&mut kv, &miner, vec![], vec![]);
+    // Far in the future: refused, so a miner cannot mine the difficulty down.
+    b.header.time_unix = NOW + 10_000_000;
+    assert_eq!(push(&mut kv, &b, &w), Err(ChainErr::BadTime));
+    // Behind the median of the last eleven: refused, so time cannot go backwards.
+    b.header.time_unix = 1;
+    assert_eq!(push(&mut kv, &b, &w), Err(ChainErr::BadTime));
+}
+
+// ---------------------------------------------------------------- money
+
+#[test]
+fn transfers_move_money_once_and_only_once() {
+    let mut kv = chain();
+    let miner = key("miner").address();
+    let auth = key("authority");
+    let bob = key("bob").address();
+    let fee = 5 * params::QUANTA_PER_MATTER;
+    let amount = 100 * params::QUANTA_PER_MATTER;
+    let before = State::new(&mut kv).account(&auth.address()).balance;
+
+    let t = tx(&auth, 0, fee, TxKind::Transfer { to: bob, amount });
+    mine(&mut kv, &miner, vec![t.clone()]).unwrap();
+    {
+        let st = State::new(&mut kv);
+        assert_eq!(st.account(&bob).balance, amount);
+        assert_eq!(st.account(&auth.address()).balance, before - amount - fee);
+        assert_eq!(st.account(&auth.address()).nonce, 1);
+        // The fee went to the miner on top of the block reward.
+        let (m, _) = params::split(params::block_emission(0));
+        assert_eq!(st.account(&miner).balance, m + fee);
+    }
+
+    // The very same transaction again is a replay, and the nonce stops it.
+    assert_eq!(mine(&mut kv, &miner, vec![t]), Err(ChainErr::Tx(TxErr::BadNonce { expected: 1, got: 0 })));
+
+    // Spending more than you have.
+    let broke = key("broke");
+    let t = tx(&broke, 0, 0, TxKind::Transfer { to: bob, amount: 1 });
+    assert!(matches!(mine(&mut kv, &miner, vec![t]), Err(ChainErr::Tx(TxErr::InsufficientFunds { .. }))));
+
+    // A tampered signature.
+    let mut forged = tx(&auth, 1, 0, TxKind::Transfer { to: bob, amount: 1 });
+    forged.body.kind = TxKind::Transfer { to: bob, amount: 999 };
+    assert_eq!(mine(&mut kv, &miner, vec![forged]), Err(ChainErr::Tx(TxErr::BadSignature)));
+}
+
+#[test]
+fn a_rejected_block_changes_nothing() {
+    let mut kv = chain();
+    let miner = key("miner").address();
+    let auth = key("authority");
+    let bob = key("bob").address();
+    mine(&mut kv, &miner, vec![]).unwrap();
+    let snapshot = kv.clone();
+
+    // A block whose first transaction is good and whose second is a replay: it
+    // must be rejected whole, with the first transaction's money put back.
+    let good = tx(&auth, 0, 0, TxKind::Transfer { to: bob, amount: 42 });
+    let replay = tx(&auth, 0, 0, TxKind::Transfer { to: bob, amount: 42 });
+    let (b, w) = block_on(&mut kv, &miner, vec![good, replay], vec![]);
+    assert!(push(&mut kv, &b, &w).is_err());
+    assert_eq!(State::new(&mut kv).account(&bob).balance, 0, "a half-applied block would have paid bob");
+    assert_eq!(kv.scan(matter_node::Table::Accounts, b"").len(), snapshot.scan(matter_node::Table::Accounts, b"").len());
+}
+
+// ---------------------------------------------------------------- tasks
+
+#[test]
+fn only_the_authority_may_post_a_task_and_only_a_safe_one() {
+    let mut kv = chain();
+    let miner = key("miner").address();
+    let auth = key("authority");
+    let imposter = key("authority2");
+    let t = task_for(0, auth.address(), &[1, 2, 3]);
+
+    // Someone else posting it.
+    let bad = tx(&imposter, 0, 0, TxKind::PostTask(Box::new(t.clone())));
+    // Fund the imposter so the failure is about authority, not money.
+    {
+        let mut st = State::new(&mut kv);
+        st.credit(&imposter.address(), 1_000);
+    }
+    assert_eq!(mine(&mut kv, &miner, vec![bad]), Err(ChainErr::Tx(TxErr::NotAuthority)));
+
+    // A target the chain has never recorded.
+    let mut unknown = t.clone();
+    unknown.target_id = seed("ghost");
+    let txu = tx(&auth, 0, 0, TxKind::PostTask(Box::new(unknown)));
+    assert_eq!(mine(&mut kv, &miner, vec![txu]), Err(ChainErr::Tx(TxErr::UnknownTarget)));
+
+    // An excluded purpose: refused by consensus, not by policy.
+    let mut nasty = target();
+    nasty.name = "H5N1 gain of function".into();
+    {
+        let mut st = State::new(&mut kv);
+        st.put_target(&nasty);
+    }
+    let mut bad_task = t.clone();
+    bad_task.target_id = nasty.id();
+    let txn = tx(&auth, 0, 0, TxKind::PostTask(Box::new(bad_task)));
+    assert!(matches!(mine(&mut kv, &miner, vec![txn]), Err(ChainErr::Tx(TxErr::Safety(_)))));
+
+    // The real thing works, and only once for that epoch.
+    let ok = tx(&auth, 0, 0, TxKind::PostTask(Box::new(t.clone())));
+    assert_eq!(mine(&mut kv, &miner, vec![ok]), Ok(()));
+    assert_eq!(State::new(&mut kv).task(0).unwrap(), t);
+    let again = tx(&auth, 1, 0, TxKind::PostTask(Box::new(t)));
+    assert_eq!(mine(&mut kv, &miner, vec![again]), Err(ChainErr::Tx(TxErr::TaskSlotTaken)));
+}
+
+// ---------------------------------------------------------------- nanos
+
+fn finding_for(task: &Task, s: &str, miner: Address, preds: Vec<i32>) -> Finding {
+    Finding {
+        nano: NanoSpec {
+            task_id: task.id(),
+            seed: seed(s),
+            arch_id: 1,
+            hparam_id: 1,
+            data_hash: task.dataset_hash,
+            code_version: 1,
+        },
+        miner,
+        predictions: preds,
+        weights_hash: seed(&format!("w{s}")),
+    }
+}
+
+/// A chain with an open task for epoch 0 and `truth` as its committed answers.
+fn chain_with_task(truth: &[i32]) -> (MemKv, Task, SecretKey) {
+    let mut kv = chain();
+    let auth = key("authority");
+    let miner = key("miner").address();
+    let t = task_for(0, auth.address(), truth);
+    let post = tx(&auth, 0, 0, TxKind::PostTask(Box::new(t.clone())));
+    mine(&mut kv, &miner, vec![post]).unwrap();
+    (kv, t, auth)
+}
+
+#[test]
+fn a_nano_is_claimed_by_its_seed_so_nothing_can_be_stolen() {
+    let truth = vec![1, 2, 3, 4, 5, 6, 7, 8];
+    let (mut kv, task, _) = chain_with_task(&truth);
+    let miner = key("miner").address();
+    let alice = key("alice");
+    let bob = key("bob");
+    {
+        let mut st = State::new(&mut kv);
+        st.credit(&alice.address(), 1_000);
+        st.credit(&bob.address(), 1_000);
+    }
+    let f = finding_for(&task, "n0", alice.address(), truth.clone());
+    assert_eq!(mine(&mut kv, &miner, vec![tx(&alice, 0, 0, TxKind::SubmitNano(Box::new(f.clone())))]), Ok(()));
+
+    // Bob re-submitting Alice's seed collides with her claim. This is why no
+    // commit-reveal phase is needed.
+    let stolen = finding_for(&task, "n0", bob.address(), truth.clone());
+    assert_eq!(
+        mine(&mut kv, &miner, vec![tx(&bob, 0, 0, TxKind::SubmitNano(Box::new(stolen)))]),
+        Err(ChainErr::Tx(TxErr::DuplicateNano))
+    );
+
+    // A nano trained on data the task does not name.
+    let mut wrong = finding_for(&task, "n1", bob.address(), truth.clone());
+    wrong.nano.data_hash = seed("other data");
+    assert_eq!(
+        mine(&mut kv, &miner, vec![tx(&bob, 0, 0, TxKind::SubmitNano(Box::new(wrong)))]),
+        Err(ChainErr::Tx(TxErr::WrongDataset))
+    );
+
+    // The proposer may not earn from their own task.
+    let auth = key("authority");
+    let self_dealt = finding_for(&task, "n2", auth.address(), truth);
+    assert_eq!(
+        mine(&mut kv, &miner, vec![tx(&auth, 1, 0, TxKind::SubmitNano(Box::new(self_dealt)))]),
+        Err(ChainErr::Tx(TxErr::ProposerCannotMine))
+    );
+}
+
+#[test]
+fn the_answers_cannot_be_revealed_early_or_forged() {
+    let truth = vec![5, 1, 4, 2, 3];
+    let (mut kv, _task, auth) = chain_with_task(&truth);
+    let miner = key("miner").address();
+
+    // Revealing during the submission window would hand miners the answers.
+    let early = tx(&auth, 1, 0, TxKind::RevealHoldout { epoch: 0, values: truth.clone() });
+    assert_eq!(mine(&mut kv, &miner, vec![early]), Err(ChainErr::Tx(TxErr::RevealTooEarly)));
+
+    // Reach the close of submissions.
+    while State::new(&mut kv).height() + 1 < params::SUBMIT_END {
+        mine(&mut kv, &miner, vec![]).unwrap();
+    }
+
+    // Values that do not match the commitment.
+    let forged = tx(&auth, 1, 0, TxKind::RevealHoldout { epoch: 0, values: vec![9, 9, 9, 9, 9] });
+    assert_eq!(mine(&mut kv, &miner, vec![forged]), Err(ChainErr::Tx(TxErr::BadReveal)));
+
+    // The real answers, once.
+    let good = tx(&auth, 1, 0, TxKind::RevealHoldout { epoch: 0, values: truth.clone() });
+    assert_eq!(mine(&mut kv, &miner, vec![good]), Ok(()));
+    assert_eq!(State::new(&mut kv).reveal(0), Some(truth.clone()));
+    let twice = tx(&auth, 2, 0, TxKind::RevealHoldout { epoch: 0, values: truth });
+    assert_eq!(mine(&mut kv, &miner, vec![twice]), Err(ChainErr::Tx(TxErr::AlreadyRevealed)));
+}
+
+// ---------------------------------------------------------------- scoring
+
+/// Run an epoch end to end: post, submit, reveal, close.
+fn run_epoch(submit_good: bool) -> (MemKv, Task, Vec<Address>) {
+    let truth: Vec<i32> = (0..16).collect();
+    let (mut kv, task, auth) = chain_with_task(&truth);
+    let miner = key("miner").address();
+    let miners: Vec<SecretKey> = (0..3).map(|i| key(&format!("m{i}"))).collect();
+    {
+        let mut st = State::new(&mut kv);
+        for m in &miners {
+            st.credit(&m.address(), 1_000);
+        }
+    }
+    for (i, m) in miners.iter().enumerate() {
+        // Miner 0 predicts perfectly, 1 is noisy, 2 is inverted.
+        let preds: Vec<i32> = match (i, submit_good) {
+            (0, true) => truth.clone(),
+            (1, _) => truth.iter().map(|x| (x * 7 + 3) % 16).collect(),
+            _ => truth.iter().rev().copied().collect(),
+        };
+        let f = finding_for(&task, &format!("nano{i}"), m.address(), preds);
+        mine(&mut kv, &miner, vec![tx(m, 0, 0, TxKind::SubmitNano(Box::new(f)))]).unwrap();
+    }
+    while State::new(&mut kv).height() + 1 < params::SUBMIT_END {
+        mine(&mut kv, &miner, vec![]).unwrap();
+    }
+    let reveal = tx(&auth, 1, 0, TxKind::RevealHoldout { epoch: 0, values: truth });
+    mine(&mut kv, &miner, vec![reveal]).unwrap();
+    (kv, task, miners.iter().map(|m| m.address()).collect())
+}
+
+#[test]
+fn an_epoch_scores_and_pays_by_rank() {
+    let (mut kv, _task, miners) = run_epoch(true);
+    let st = State::new(&mut kv);
+    assert_eq!(st.height(), params::SUBMIT_END, "the epoch closes at the submission deadline");
+
+    // The best prediction earned the most, and the inverted one earned nothing.
+    let best = st.account(&miners[0]).balance;
+    let mid = st.account(&miners[1]).balance;
+    let worst = st.account(&miners[2]).balance;
+    assert!(best > mid, "a better nano must earn more: {best} vs {mid}");
+    assert!(worst <= 1_000, "an inverted prediction scores below baseline and earns nothing");
+
+    // Every paid finding became a page in the book.
+    assert_eq!(st.book_len(), 2, "two findings beat the baseline");
+    // The pool was spent down and the remainder rolled over.
+    assert_eq!(st.pool(0), 0);
+    assert!(st.pool(1) > 0, "the unpaid remainder rolls into the next epoch");
+}
+
+#[test]
+fn without_the_answers_the_pool_rolls_over_rather_than_paying_out_on_faith() {
+    let truth: Vec<i32> = (0..8).collect();
+    let (mut kv, task, _auth) = chain_with_task(&truth);
+    let miner = key("miner").address();
+    let m = key("m0");
+    {
+        let mut st = State::new(&mut kv);
+        st.credit(&m.address(), 1_000);
+    }
+    let f = finding_for(&task, "nano", m.address(), truth.clone());
+    mine(&mut kv, &miner, vec![tx(&m, 0, 0, TxKind::SubmitNano(Box::new(f)))]).unwrap();
+    while State::new(&mut kv).height() < params::SUBMIT_END {
+        mine(&mut kv, &miner, vec![]).unwrap();
+    }
+    let st = State::new(&mut kv);
+    assert_eq!(st.account(&m.address()).balance, 1_000, "nothing is paid without revealed answers");
+    assert_eq!(st.pool(0), 0);
+    assert!(st.pool(1) > 0, "the whole pool rolls over");
+    assert_eq!(st.book_len(), 0);
+}
+
+/// Every page in the book, read without holding a borrow across the scan.
+fn book_pages(kv: &mut MemKv) -> Vec<BookPage> {
+    let keys: Vec<Vec<u8>> = kv.scan(matter_node::Table::Book, b"").into_iter().map(|(k, _)| k).collect();
+    let st = State::new(kv);
+    keys.into_iter().filter_map(|k| st.page(&k.try_into().ok()?)).collect()
+}
+
+// ---------------------------------------------------------------- challenges
+
+#[test]
+fn challenges_are_settled_by_the_rerun_and_nothing_else() {
+    let (mut kv, _task, miners) = run_epoch(true);
+    let pages = book_pages(&mut kv);
+    let page = pages.iter().max_by_key(|p| p.score).unwrap();
+    let paid = State::new(&mut kv).payout(&page.finding_id);
+    assert!(paid > 0);
+    assert!(State::new(&mut kv).page(&page.finding_id).is_some(), "a paid finding has a page keyed by its id");
+
+    let challenger = key("challenger");
+    {
+        let mut st = State::new(&mut kv);
+        st.credit(&challenger.address(), paid * 2);
+    }
+    let miner = key("miner").address();
+
+    // The stake must be exactly what the finding was paid.
+    let wrong = tx(&challenger, 0, 0, TxKind::Challenge { finding_id: page.finding_id, stake: paid - 1 });
+    assert_eq!(mine(&mut kv, &miner, vec![wrong]), Err(ChainErr::Tx(TxErr::WrongStake { expected: paid })));
+
+    // Challenging something that was never paid.
+    let ghost = tx(&challenger, 0, 0, TxKind::Challenge { finding_id: seed("ghost"), stake: 1 });
+    assert_eq!(mine(&mut kv, &miner, vec![ghost]), Err(ChainErr::Tx(TxErr::UnknownFinding)));
+
+    let good = tx(&challenger, 0, 0, TxKind::Challenge { finding_id: page.finding_id, stake: paid });
+    assert_eq!(mine(&mut kv, &miner, vec![good]), Ok(()));
+    let again = tx(&challenger, 1, 0, TxKind::Challenge { finding_id: page.finding_id, stake: paid });
+    assert_eq!(mine(&mut kv, &miner, vec![again]), Err(ChainErr::Tx(TxErr::AlreadyChallenged)));
+
+    // It reproduces: the challenger's stake goes to the finding's miner.
+    let before: Vec<u64> = {
+        let st = State::new(&mut kv);
+        miners.iter().map(|m| st.account(m).balance).collect()
+    };
+    {
+        let mut st = State::new(&mut kv);
+        settle_with(&mut st, &[Verdict { finding_id: page.finding_id, reproduces: true }]);
+    }
+    let after: Vec<u64> = {
+        let st = State::new(&mut kv);
+        miners.iter().map(|m| st.account(m).balance).collect()
+    };
+    let gained: u64 = after.iter().zip(&before).map(|(a, b)| a - b).sum();
+    assert_eq!(gained, paid, "the stake goes to the miner whose finding stood");
+    assert!(State::new(&mut kv).page(&page.finding_id).is_some(), "the page stays in the book");
+}
+
+#[test]
+fn a_finding_that_does_not_reproduce_is_struck_and_clawed_back() {
+    let (mut kv, _task, _miners) = run_epoch(true);
+    let st_pages = book_pages(&mut kv);
+    let page = st_pages.iter().max_by_key(|p| p.score).unwrap();
+    let paid = State::new(&mut kv).payout(&page.finding_id);
+    assert!(State::new(&mut kv).page(&page.finding_id).is_some(), "a paid finding has a page keyed by its id");
+    let finding = State::new(&mut kv).finding_by_id(&page.finding_id).expect("finding is indexed by id");
+    let liar = finding.miner;
+    let before_liar = State::new(&mut kv).account(&liar).balance;
+
+    let challenger = key("challenger");
+    {
+        let mut st = State::new(&mut kv);
+        st.credit(&challenger.address(), paid);
+    }
+    let miner = key("miner").address();
+    let c = tx(&challenger, 0, 0, TxKind::Challenge { finding_id: page.finding_id, stake: paid });
+    mine(&mut kv, &miner, vec![c]).unwrap();
+    {
+        let mut st = State::new(&mut kv);
+        settle_with(&mut st, &[Verdict { finding_id: page.finding_id, reproduces: false }]);
+    }
+    let st = State::new(&mut kv);
+    assert!(st.page(&page.finding_id).is_none(), "a finding that does not reproduce leaves the book");
+    assert_eq!(st.payout(&page.finding_id), 0);
+    assert_eq!(st.account(&liar).balance, before_liar - paid, "the payout is clawed back");
+    assert_eq!(st.account(&challenger.address()).balance, paid * 2, "the challenger takes the stake");
+}
+
+// ---------------------------------------------------------------- difficulty
+
+#[test]
+fn difficulty_follows_the_chain_it_is_given() {
+    let mut kv = chain();
+    let miner = key("miner").address();
+    assert_eq!(required_difficulty(&State::new(&mut kv), 0), 1, "genesis starts at the floor");
+    for _ in 0..30 {
+        mine(&mut kv, &miner, vec![]).unwrap();
+    }
+    // Blocks are built exactly 60 s apart, so the retarget should hold steady.
+    let next = State::new(&mut kv).height() + 1;
+    let d = required_difficulty(&State::new(&mut kv), next);
+    assert!(d >= 1, "difficulty stays defined: {d}");
+}

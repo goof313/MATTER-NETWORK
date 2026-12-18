@@ -60,14 +60,41 @@ impl Target {
 }
 
 /// How the scored set is kept out of reach of training.
+///
+/// Both kinds commit to the scored values up front. The values themselves reach
+/// the chain in a `RevealHoldout` transaction once submissions close, and every
+/// node checks them against this commitment — so scoring never depends on any
+/// party being online or honest, only on arithmetic.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Holdout {
     /// Scored on results published after `cutoff_unix`; training data is
-    /// everything before it. Nobody can forge results the world already holds.
-    BackDated { cutoff_unix: u64 },
+    /// everything before it. The answers already exist in the world, so nobody —
+    /// the proposer included — can forge them, and the cutoff lets anyone audit
+    /// that the scored rows really postdate it.
+    BackDated { cutoff_unix: u64, scored_commitment: Hash32 },
     /// Proposer withholds rows and publishes their hash. Allowed, but the
     /// proposer may not earn in this task.
     Sealed { commitment: Hash32 },
+}
+
+impl Holdout {
+    /// What the revealed values must hash to.
+    pub fn commitment(&self) -> Hash32 {
+        match self {
+            Holdout::BackDated { scored_commitment, .. } => *scored_commitment,
+            Holdout::Sealed { commitment } => *commitment,
+        }
+    }
+
+    /// The commitment a set of scored values produces.
+    pub fn commit(epoch: u64, values: &[i32]) -> Hash32 {
+        let mut b = Vec::with_capacity(values.len() * 4 + 8);
+        b.extend_from_slice(&epoch.to_be_bytes());
+        for v in values {
+            b.extend_from_slice(&v.to_be_bytes());
+        }
+        crate::hash::tagged("MATTER/HOLDOUT", &[&b])
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -111,8 +138,8 @@ impl Canonical for Task {
     fn encode_into(&self, e: &mut Enc) {
         e.u64(self.epoch).fixed(&self.target_id).fixed(&self.dataset_hash).str(&self.dataset_url);
         match self.holdout {
-            Holdout::BackDated { cutoff_unix } => {
-                e.u8(1).u64(cutoff_unix);
+            Holdout::BackDated { cutoff_unix, scored_commitment } => {
+                e.u8(1).u64(cutoff_unix).fixed(&scored_commitment);
             }
             Holdout::Sealed { commitment } => {
                 e.u8(2).fixed(&commitment);
@@ -124,6 +151,41 @@ impl Canonical for Task {
             .u32(self.caps.max_train_bytes)
             .u32(self.caps.cpu_seconds);
         e.u64(self.reward_pool).fixed(&self.proposer.0).u64(self.open_block);
+    }
+}
+
+impl Task {
+    pub fn decode(b: &[u8]) -> Result<Self, DecErr> {
+        let mut d = Dec::new(b);
+        let t = Self::decode_from(&mut d)?;
+        d.end()?;
+        Ok(t)
+    }
+
+    pub fn decode_from(d: &mut Dec) -> Result<Self, DecErr> {
+        Ok(Task {
+            epoch: d.u64()?,
+            target_id: d.hash32()?,
+            dataset_hash: d.hash32()?,
+            dataset_url: d.str()?,
+            holdout: match d.u8()? {
+                1 => Holdout::BackDated { cutoff_unix: d.u64()?, scored_commitment: d.hash32()? },
+                2 => Holdout::Sealed { commitment: d.hash32()? },
+                _ => return Err(DecErr::Bad),
+            },
+            scoring_rule: d.u16()?,
+            topk: d.u32()?,
+            baseline: d.i64()?,
+            caps: NanoCaps {
+                max_params: d.u32()?,
+                max_weight_bytes: d.u32()?,
+                max_train_bytes: d.u32()?,
+                cpu_seconds: d.u32()?,
+            },
+            reward_pool: d.u64()?,
+            proposer: Address(d.hash32()?),
+            open_block: d.u64()?,
+        })
     }
 }
 
@@ -154,6 +216,17 @@ impl Canonical for NanoSpec {
 }
 
 impl NanoSpec {
+    pub fn decode_from(d: &mut Dec) -> Result<Self, DecErr> {
+        Ok(NanoSpec {
+            task_id: d.hash32()?,
+            seed: d.take32()?,
+            arch_id: d.u16()?,
+            hparam_id: d.u16()?,
+            data_hash: d.hash32()?,
+            code_version: d.u32()?,
+        })
+    }
+
     /// Wire size of a nano, which is what makes a 7,000-strong swarm cheap to record.
     pub const WIRE_LEN: usize = 32 + 32 + 2 + 2 + 32 + 4;
 }
@@ -178,6 +251,22 @@ impl Canonical for Finding {
 }
 
 impl Finding {
+    pub fn decode_from(d: &mut Dec) -> Result<Self, DecErr> {
+        Ok(Finding {
+            nano: NanoSpec::decode_from(d)?,
+            miner: Address(d.hash32()?),
+            predictions: d.i32s()?,
+            weights_hash: d.hash32()?,
+        })
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self, DecErr> {
+        let mut d = Dec::new(b);
+        let f = Self::decode_from(&mut d)?;
+        d.end()?;
+        Ok(f)
+    }
+
     /// A nano is identified by its seed within a task, and the chain rejects a
     /// second submission of the same one. That is why findings need no
     /// commit-reveal: there is nothing to steal. Copying a rival's predictions
@@ -207,6 +296,28 @@ pub struct BookPage {
     pub score: i64,
     pub label: Label,
     pub accepted_block: u64,
+}
+
+impl BookPage {
+    pub fn decode(b: &[u8]) -> Result<Self, DecErr> {
+        let mut d = Dec::new(b);
+        let p = BookPage {
+            task_id: d.hash32()?,
+            finding_id: d.hash32()?,
+            target_id: d.hash32()?,
+            score: d.i64()?,
+            label: match d.u8()? {
+                1 => Label::Raw,
+                2 => Label::CrossChecked,
+                3 => Label::IndependentlyMatched,
+                4 => Label::LabConfirmed,
+                _ => return Err(DecErr::Bad),
+            },
+            accepted_block: d.u64()?,
+        };
+        d.end()?;
+        Ok(p)
+    }
 }
 
 impl Canonical for BookPage {

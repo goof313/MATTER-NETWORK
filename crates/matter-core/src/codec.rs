@@ -104,6 +104,12 @@ impl<'a> Dec<'a> {
     pub fn hash32(&mut self) -> Result<Hash32, DecErr> {
         Ok(self.take(32)?.try_into().unwrap())
     }
+    pub fn take32(&mut self) -> Result<[u8; 32], DecErr> {
+        Ok(self.take(32)?.try_into().unwrap())
+    }
+    pub fn u16(&mut self) -> Result<u16, DecErr> {
+        Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap()))
+    }
     pub fn bytes(&mut self) -> Result<Vec<u8>, DecErr> {
         let n = self.u32()? as usize;
         Ok(self.take(n)?.to_vec())

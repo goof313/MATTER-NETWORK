@@ -123,3 +123,22 @@ chemistry toolkit to verify a finding** and consensus never depends on one.
 
 Findings on Matter are computational predictions. They are not treatments, and
 the book says so on every page.
+
+## Running a node
+
+```
+cargo build --release
+./target/release/matter-node init  ~/.matter
+./target/release/matter-node demo  ~/.matter
+./target/release/matter-node status ~/.matter
+```
+
+`init` creates the chain and a wallet; the 32-byte seed in `wallet.seed` is the
+whole key, so back it up. `demo` runs a full epoch on one machine with real
+training — it posts a task over a back-dated split, mines blocks by training
+nanos until one's weights hash beats the target, submits a swarm, reveals the
+answers and pays out by rank. `status` prints the tip, the open task, the pool,
+the book and your balance.
+
+Peer-to-peer gossip is the next stage; today the node runs a chain locally,
+which is what proves the rules hold end to end.

@@ -28,7 +28,7 @@ fn demo_task(target: &Target) -> Task {
         target_id: target.id(),
         dataset_hash: seed("kras-data"),
         dataset_url: "https://matter.example/datasets/kras-g12c-v1".into(),
-        holdout: Holdout::BackDated { cutoff_unix: 1_767_225_600 },
+        holdout: Holdout::BackDated { cutoff_unix: 1_767_225_600, scored_commitment: seed("holdout") },
         scoring_rule: RULE_SPEARMAN_TOPK,
         topk: 10,
         baseline: 150_000,
