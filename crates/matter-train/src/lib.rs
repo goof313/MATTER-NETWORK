@@ -24,6 +24,7 @@
 //! anything, and consensus never depends on one.
 
 pub mod prng;
+pub mod synth;
 
 use matter_core::hash::{tagged, Hash32};
 use matter_core::types::NanoSpec;

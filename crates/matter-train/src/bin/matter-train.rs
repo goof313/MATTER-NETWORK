@@ -15,60 +15,13 @@ use matter_core::hash::{hex, tagged, Hash32};
 use matter_core::keys::{Address, SecretKey};
 use matter_core::score::{payouts, rank_findings, spearman_scaled, topk_enrichment, Scored, SCORE_SCALE};
 use matter_core::types::*;
-use matter_train::prng::Stream;
 use matter_train::*;
 
 fn seed(tag: &str) -> [u8; 32] {
     tagged("MATTER/VECTOR", &[tag.as_bytes()])
 }
 
-// ---------------------------------------------------------------- synthetic data
-//
-// Stands in for a real assay table while Phase 2 proves the mechanism. The
-// protocol properties below (determinism, re-run, contamination, scoring) do not
-// depend on the data being real; the *science* does, which is why the loader
-// also takes a real fingerprint table.
-
-const BITS: u32 = 1024;
-const SET_BITS: usize = 50;
-
-fn synth_dataset(tag: &str, n_rows: usize, cutoff: u64) -> Dataset {
-    let mut rng = Stream::new("MATTER/SYNTH", &seed(tag));
-    // A sparse "true" structure-activity relationship: some bits matter, some
-    // pairs of bits matter together.
-    let truth: Vec<(u32, i32)> = (0..40).map(|_| (rng.below(BITS), rng.centered(ONE / 2))).collect();
-    let pairs: Vec<(u32, u32, i32)> =
-        (0..20).map(|_| (rng.below(BITS), rng.below(BITS), rng.centered(ONE / 3))).collect();
-
-    let mut rows = Vec::with_capacity(n_rows);
-    for k in 0..n_rows {
-        // Later rows explore slightly different chemistry, so the back-dated
-        // split is harder than a random one — as it is in reality.
-        let late = k * 100 / n_rows >= 70;
-        let lo = if late { BITS / 4 } else { 0 };
-        let span = if late { BITS - BITS / 4 } else { BITS };
-
-        let mut bits: Vec<u32> = (0..SET_BITS).map(|_| lo + rng.below(span)).collect();
-        bits.sort_unstable();
-        bits.dedup();
-
-        let mut v: i64 = 0;
-        for (b, w) in &truth {
-            if bits.binary_search(b).is_ok() {
-                v += *w as i64;
-            }
-        }
-        for (a, b, w) in &pairs {
-            if bits.binary_search(a).is_ok() && bits.binary_search(b).is_ok() {
-                v += *w as i64;
-            }
-        }
-        v += rng.centered(ONE / 8) as i64; // measurement noise
-        let published_unix = cutoff - 86_400 * 365 + (k as u64 * 86_400 * 500 / n_rows as u64);
-        rows.push(Row { bits, value: v.clamp(i32::MIN as i64, i32::MAX as i64) as i32, published_unix });
-    }
-    Dataset { n_bits: BITS, rows }
-}
+use matter_train::synth::{dataset as synth_dataset, BITS};
 
 fn demo_task(train: &Dataset, cutoff: u64, proposer: Address) -> Task {
     Task {
@@ -95,7 +48,7 @@ fn nano_for(task_id: Hash32, s: [u8; 32], data_hash: Hash32) -> NanoSpec {
 
 fn demo() {
     let cutoff = 1_767_225_600u64;
-    let all = synth_dataset("demo", 3_000, cutoff);
+    let all = synth_dataset(seed("demo"), 3_000, cutoff);
     let (train_set, scored_set) = all.back_dated_split(cutoff);
     println!("Back-dated split at the task cutoff");
     println!("  train  {} rows published before the cutoff", train_set.rows.len());
@@ -193,7 +146,7 @@ fn demo() {
 
 fn bench() {
     let cutoff = 1_767_225_600u64;
-    let (train_set, _) = synth_dataset("demo", 3_000, cutoff).back_dated_split(cutoff);
+    let (train_set, _) = synth_dataset(seed("demo"), 3_000, cutoff).back_dated_split(cutoff);
     let spec = nano_for(seed("task"), seed("bench"), train_set.hash());
     let t = Instant::now();
     let w = train(&train_set, &spec, ARCH_FP1024_H64, HP_DEFAULT).unwrap();
@@ -217,7 +170,7 @@ fn bench() {
 
 fn mine(difficulty: u64) {
     let cutoff = 1_767_225_600u64;
-    let (train_set, _) = synth_dataset("demo", 1_000, cutoff).back_dated_split(cutoff);
+    let (train_set, _) = synth_dataset(seed("demo"), 1_000, cutoff).back_dated_split(cutoff);
     let task_id = seed("task");
     let miner = SecretKey::from_seed(seed("alice")).address();
     let prev = seed("prev-block");
@@ -270,7 +223,7 @@ fn mine(difficulty: u64) {
 fn vectors() {
     println!("# Matter nano training vectors v1");
     let cutoff = 1_767_225_600u64;
-    let all = synth_dataset("demo", 500, cutoff);
+    let all = synth_dataset(seed("demo"), 500, cutoff);
     println!("dataset hash {}", hex(&all.hash()));
     let (tr, sc) = all.back_dated_split(cutoff);
     println!("split train {} scored {}", tr.rows.len(), sc.rows.len());
