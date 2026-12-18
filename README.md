@@ -100,11 +100,12 @@ chemistry toolkit to verify a finding** and consensus never depends on one.
 
 | | |
 |---|---|
-| One nano trained | **125 ms** on one CPU core — 480× inside the 60 s verification bound |
-| Nano size | 65,665 parameters, 256 KB of weights, a **104-byte** spec |
-| Inference | 2.3 µs per molecule, which is what a released nano costs a node |
+| One nano trained | **38 ms** on one CPU core — 1,560× inside the 60 s verification bound |
+| Nano size | 16,417 parameters, **32 KB** of weights, a **104-byte** spec |
+| Inference | 0.6 µs per molecule, which is what a released nano costs a node |
 | Determinism | bit-identical across repeats **and across optimisation levels** |
-| Learns | Spearman ≈ 0.87 on rows published after the cutoff, with chemistry drift |
+| Learns | Spearman ≈ 0.84 on rows published after the cutoff, with chemistry drift |
+| GPU | every card in a 6-GPU rig trains **bit-identically to the reference** |
 | Find vs verify | thousands of trainings to find a block, one to check it |
 
 ## Roadmap
@@ -113,7 +114,8 @@ chemistry toolkit to verify a finding** and consensus never depends on one.
 |---|---|---|
 | 1 | Spec + `matter-core` | **done** |
 | 2 | `matter-train`: the deterministic fixed-point nano trainer | **done (CPU reference)** |
-| 2b | GPU kernel matching the reference bit for bit; real assay data | next |
+| 2b | GPU kernel matching the reference bit for bit — **done**, verified on Ampere and Turing | |
+| 2c | Real assay data | next |
 | 3 | `matter-node`: chain, storage, P2P, epochs, the book, the swarm runtime, light RPC | |
 | 4 | Matter mining in LIFEminer, 3-step install, HiveOS | |
 | 5 | Website dashboard and book reader on live node data; wallet app | |

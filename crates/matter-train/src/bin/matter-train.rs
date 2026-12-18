@@ -41,7 +41,7 @@ fn demo_task(train: &Dataset, cutoff: u64, proposer: Address) -> Task {
 }
 
 fn nano_for(task_id: Hash32, s: [u8; 32], data_hash: Hash32) -> NanoSpec {
-    NanoSpec { task_id, seed: s, arch_id: ARCH_FP1024_H64, hparam_id: HP_DEFAULT, data_hash, code_version: 1 }
+    NanoSpec { task_id, seed: s, arch_id: ARCH_FP1024_H16, hparam_id: HP_DEFAULT, data_hash, code_version: 1 }
 }
 
 // ---------------------------------------------------------------- demo
@@ -65,7 +65,7 @@ fn demo() {
     for k in 0..8u32 {
         let spec = nano_for(task.id(), tagged("MATTER/SWARM", &[&k.to_be_bytes()]), train_set.hash());
         let t = Instant::now();
-        let w = train(&train_set, &spec, ARCH_FP1024_H64, HP_DEFAULT).expect("train");
+        let w = train(&train_set, &spec, ARCH_FP1024_H16, HP_DEFAULT).expect("train");
         let preds = predict_all(&w, &scored_set);
         let rho = spearman_scaled(&preds, &truth).unwrap();
         let enr = topk_enrichment(&preds, &truth, task.topk as usize);
@@ -105,8 +105,8 @@ fn demo() {
 
     // 1. Determinism — the property the whole consensus rests on.
     let spec = nano_for(task.id(), seed("repeat"), train_set.hash());
-    let a = train(&train_set, &spec, ARCH_FP1024_H64, HP_DEFAULT).unwrap();
-    let b = train(&train_set, &spec, ARCH_FP1024_H64, HP_DEFAULT).unwrap();
+    let a = train(&train_set, &spec, ARCH_FP1024_H16, HP_DEFAULT).unwrap();
+    let b = train(&train_set, &spec, ARCH_FP1024_H16, HP_DEFAULT).unwrap();
     println!(
         "Determinism: re-training the same spec gives {}",
         if a == b { "identical weights" } else { "DIFFERENT WEIGHTS" }
@@ -122,9 +122,9 @@ fn demo() {
         // hash check has to be bypassed the way a dishonest miner would.
         let mut s = cheat_spec;
         s.data_hash = cheat_data.hash();
-        train(&cheat_data, &s, ARCH_FP1024_H64, HP_DEFAULT).unwrap()
+        train(&cheat_data, &s, ARCH_FP1024_H16, HP_DEFAULT).unwrap()
     };
-    let honest_rerun = train(&train_set, &cheat_spec, ARCH_FP1024_H64, HP_DEFAULT).unwrap();
+    let honest_rerun = train(&train_set, &cheat_spec, ARCH_FP1024_H16, HP_DEFAULT).unwrap();
     let cheat_preds = predict_all(&cheat_w, &scored_set);
     println!(
         "Contamination: the cheat scores {} (vs {} honest best) — and is caught: declared-data re-run gives {}",
@@ -149,7 +149,7 @@ fn bench() {
     let (train_set, _) = synth_dataset(seed("demo"), 3_000, cutoff).back_dated_split(cutoff);
     let spec = nano_for(seed("task"), seed("bench"), train_set.hash());
     let t = Instant::now();
-    let w = train(&train_set, &spec, ARCH_FP1024_H64, HP_DEFAULT).unwrap();
+    let w = train(&train_set, &spec, ARCH_FP1024_H16, HP_DEFAULT).unwrap();
     let dt = t.elapsed();
     println!("one nano: {:.2?} on this CPU, single-threaded", dt);
     println!("cap is 60 s, so this is {:.0}x inside the bound", 60.0 / dt.as_secs_f64());
@@ -182,7 +182,7 @@ fn mine(difficulty: u64) {
     for nonce in 0u64.. {
         let s = pot_seed(&prev, &miner, nonce, &task_id);
         let spec = nano_for(task_id, s, train_set.hash());
-        let w = train(&train_set, &spec, ARCH_FP1024_H64, HP_DEFAULT).unwrap();
+        let w = train(&train_set, &spec, ARCH_FP1024_H16, HP_DEFAULT).unwrap();
         let wh = w.hash();
         if meets_target(&wh, &target) {
             let elapsed = t.elapsed();
@@ -205,7 +205,7 @@ fn mine(difficulty: u64) {
             };
             // Verification: one training, not thousands.
             let v = Instant::now();
-            let recomputed = train(&train_set, &header.nano, ARCH_FP1024_H64, HP_DEFAULT).unwrap().hash();
+            let recomputed = train(&train_set, &header.nano, ARCH_FP1024_H16, HP_DEFAULT).unwrap().hash();
             let ok = check_pot(&header, &recomputed, &target);
             println!("  verified in {:.1?} with one re-training: {:?}", v.elapsed(), ok);
             println!("  found/verify work ratio: {}x", nonce + 1);
@@ -230,7 +230,7 @@ fn vectors() {
     println!("train hash {}", hex(&tr.hash()));
     for k in 0..3u32 {
         let spec = nano_for(seed("task"), tagged("MATTER/SWARM", &[&k.to_be_bytes()]), tr.hash());
-        let w = train(&tr, &spec, ARCH_FP1024_H64, HP_DEFAULT).unwrap();
+        let w = train(&tr, &spec, ARCH_FP1024_H16, HP_DEFAULT).unwrap();
         let preds = predict_all(&w, &sc);
         let truth: Vec<i32> = sc.rows.iter().map(|r| r.value).collect();
         println!(
@@ -266,7 +266,7 @@ fn real(path: &str, cutoff: u64, n_nanos: u32) {
     for k in 0..n_nanos {
         let spec = nano_for(seed("task"), tagged("MATTER/SWARM", &[&k.to_be_bytes()]), tr.hash());
         let t = Instant::now();
-        let w = train(&tr, &spec, ARCH_FP1024_H64, HP_DEFAULT).expect("train");
+        let w = train(&tr, &spec, ARCH_FP1024_H16, HP_DEFAULT).expect("train");
         let preds = predict_all(&w, &sc);
         let rho = spearman_scaled(&preds, &truth).unwrap_or(0);
         best = best.max(rho);

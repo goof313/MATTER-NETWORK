@@ -16,6 +16,22 @@
 //!
 //! Values are fixed-point Q16: the stored integer is the real value times 65536.
 //!
+//! ## Why the shape is what it is
+//!
+//! The input-to-hidden weights are **int16 and 32 KB in total**, which is not an
+//! arbitrary choice: it is the largest layer that fits in a GPU's shared memory
+//! on every card from the GTX 10 series up. With the weights resident there, a
+//! miner's training loop never touches global memory, and cards with weak random
+//! memory access — mining cards especially — stop being crippled by it.
+//! Measured on real hardware, keeping them in global memory made a CMP 30HX
+//! 7.5x slower than an RTX A400 despite having 3.7x the cores.
+//!
+//! The width of the fingerprint is what carries the chemistry: folding 1024 bits
+//! down to 512 cost a third of the accuracy, while cutting hidden units from 64
+//! to 16 cost 2.7%. So the input stays wide and the hidden layer is narrow.
+//! int16 loses nothing either: trained weights peak around 0.11, well inside the
+//! +-0.5 that Q16 allows.
+//!
 //! ## What the chain consumes
 //!
 //! Nanos train on **molecular fingerprints, not SMILES**. Turning a molecule
@@ -36,6 +52,9 @@ const SHIFT: u32 = 16;
 
 /// Error clipping, so one wild sample cannot blow the weights up.
 const MAX_ERR: i64 = 4 * ONE as i64;
+
+/// Input-to-hidden weights are int16, so the layer fits in GPU shared memory.
+pub type W1 = i16;
 
 // ---------------------------------------------------------------- data
 
@@ -170,17 +189,26 @@ pub struct HParams {
     pub init_range: i32,
 }
 
-/// `arch_id = 1`: a 1024-bit fingerprint into 64 hidden units into one value.
-pub const ARCH_FP1024_H64: u16 = 1;
+/// `arch_id = 1`: a 1024-bit fingerprint into 16 hidden units into one value.
+/// 32 KB of int16 weights, which is what makes it shared-memory resident.
+pub const ARCH_FP1024_H16: u16 = 1;
 /// `hparam_id = 1`: the default schedule.
 pub const HP_DEFAULT: u16 = 1;
 
 pub fn arch(id: u16) -> Option<Arch> {
     match id {
-        ARCH_FP1024_H64 => Some(Arch { n_in: 1024, n_hidden: 64 }),
-        2 => Some(Arch { n_in: 2048, n_hidden: 128 }),
+        ARCH_FP1024_H16 => Some(Arch { n_in: 1024, n_hidden: 16 }),
+        // 64 KB of weights: shared-memory resident only from sm_75 up, so this
+        // one is held back until the network can require newer cards.
+        2 => Some(Arch { n_in: 1024, n_hidden: 32 }),
         _ => None,
     }
+}
+
+/// Bytes of GPU shared memory an architecture needs: int16 weights, plus the
+/// biases, the second layer and one hidden vector as int32.
+pub fn shared_bytes(a: Arch) -> usize {
+    a.n_in as usize * a.n_hidden as usize * 2 + a.n_hidden as usize * 12
 }
 
 pub fn hparams(id: u16) -> Option<HParams> {
@@ -196,8 +224,9 @@ pub fn hparams(id: u16) -> Option<HParams> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Weights {
     pub arch: Arch,
-    /// Input to hidden, row-major: `w1[i * n_hidden + j]`.
-    pub w1: Vec<i32>,
+    /// Input to hidden, row-major: `w1[i * n_hidden + j]`, int16 so the layer is
+    /// 32 KB and lives in shared memory on the GPU.
+    pub w1: Vec<W1>,
     pub b1: Vec<i32>,
     pub w2: Vec<i32>,
     pub b2: i32,
@@ -211,10 +240,13 @@ impl Weights {
     /// Canonical bytes: big-endian, in a fixed order, so the hash of a trained
     /// nano is the same everywhere.
     pub fn encode(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(self.params() * 4 + 8);
+        let mut b = Vec::with_capacity(self.w1.len() * 2 + (self.b1.len() + self.w2.len() + 1) * 4 + 8);
         b.extend_from_slice(&self.arch.n_in.to_be_bytes());
         b.extend_from_slice(&self.arch.n_hidden.to_be_bytes());
-        for v in self.w1.iter().chain(&self.b1).chain(&self.w2).chain(core::iter::once(&self.b2)) {
+        for v in &self.w1 {
+            b.extend_from_slice(&v.to_be_bytes());
+        }
+        for v in self.b1.iter().chain(&self.w2).chain(core::iter::once(&self.b2)) {
             b.extend_from_slice(&v.to_be_bytes());
         }
         b
@@ -242,7 +274,7 @@ impl Weights {
 
     /// One hidden unit, post-ReLU. Summed over set bits in ascending order —
     /// that fixed order is what a GPU implementation must also use.
-    fn hidden(&self, bits: &[u32], j: usize) -> i32 {
+    pub fn hidden(&self, bits: &[u32], j: usize) -> i32 {
         let h = self.n_hidden();
         let mut acc: i64 = self.b1[j] as i64;
         for &i in bits {
@@ -275,6 +307,12 @@ pub enum TrainErr {
 pub fn train(data: &Dataset, spec: &NanoSpec, arch_id: u16, hparam_id: u16) -> Result<Weights, TrainErr> {
     let a = arch(arch_id).ok_or(TrainErr::UnknownArch)?;
     let hp = hparams(hparam_id).ok_or(TrainErr::UnknownHParams)?;
+    train_explicit(data, spec, a, hp)
+}
+
+/// Train with an architecture given directly rather than by id. Consensus always
+/// goes through [`train`]; this exists for experiments on new shapes.
+pub fn train_explicit(data: &Dataset, spec: &NanoSpec, a: Arch, hp: HParams) -> Result<Weights, TrainErr> {
     if data.rows.is_empty() {
         return Err(TrainErr::EmptyDataset);
     }
@@ -284,12 +322,13 @@ pub fn train(data: &Dataset, spec: &NanoSpec, arch_id: u16, hparam_id: u16) -> R
     if data.rows.iter().any(|r| r.bits.iter().any(|&b| b >= a.n_in)) {
         return Err(TrainErr::BitOutOfRange);
     }
+    debug_assert!(shared_bytes(a) <= 48 << 10, "an architecture must fit in GPU shared memory");
 
     let h = a.n_hidden as usize;
     let mut init = Stream::new("MATTER/INIT", &spec.seed);
     let mut w = Weights {
         arch: a,
-        w1: (0..a.n_in as usize * h).map(|_| init.centered(hp.init_range)).collect(),
+        w1: (0..a.n_in as usize * h).map(|_| init.centered(hp.init_range) as W1).collect(),
         b1: (0..h).map(|_| init.centered(hp.init_range)).collect(),
         w2: (0..h).map(|_| init.centered(hp.init_range)).collect(),
         b2: 0,
@@ -331,7 +370,7 @@ pub fn train(data: &Dataset, spec: &NanoSpec, arch_id: u16, hparam_id: u16) -> R
                 if dh != 0 {
                     for &i in &row.bits {
                         let k = i as usize * h + j;
-                        w.w1[k] = sub_shift(w.w1[k], dh, hp.lr_shift);
+                        w.w1[k] = sub_shift_w1(w.w1[k], dh, hp.lr_shift);
                     }
                     w.b1[j] = sub_shift(w.b1[j], dh, hp.lr_shift);
                 }
@@ -347,6 +386,14 @@ pub fn train(data: &Dataset, spec: &NanoSpec, arch_id: u16, hparam_id: u16) -> R
 #[inline]
 fn sub_shift(v: i32, g: i64, shift: u32) -> i32 {
     (v as i64).saturating_sub(g >> shift).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+/// The same, clamped to int16. Trained weights sit far inside this range, so the
+/// clamp is a guard rather than a limit — but it must saturate identically
+/// everywhere, not wrap.
+#[inline]
+fn sub_shift_w1(v: W1, g: i64, shift: u32) -> W1 {
+    (v as i64).saturating_sub(g >> shift).clamp(W1::MIN as i64, W1::MAX as i64) as W1
 }
 
 /// Predictions for a scored set, in row order — what a finding publishes.

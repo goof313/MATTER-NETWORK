@@ -75,7 +75,21 @@ no floating point in the training loop. Consequences, all of them wanted:
 - **Integer-friendly** — mining cards with throttled float hardware are strong at
   this, not weak.
 
-Caps: ≤ 2 M parameters, ≤ 8 MB of int8 weights, ≤ 100 MB of training data.
+**The shape is set by GPU shared memory, deliberately.** `arch_id = 1` is a
+1024-bit fingerprint into 16 hidden units, with the input layer stored as int16:
+**32 KB in total**, the largest layer that fits in shared memory on every card
+from the GTX 10 series up. With the weights resident there, a miner's inner loop
+never touches global memory. That matters more than it sounds: measured on real
+hardware, holding the weights in global memory made a CMP 30HX **7.5x slower**
+than an RTX A400 despite having 3.7x the cores, because random global access is
+the one thing those cards are bad at.
+
+The fingerprint stays wide because that is where the chemistry is — folding 1024
+bits to 512 cost a third of the accuracy, while cutting hidden units from 64 to
+16 cost 2.7%. int16 costs nothing: trained weights peak near 0.11, well inside
+the ±0.5 that Q16 allows.
+
+Caps: ≤ 2 M parameters, ≤ 8 MB of weights, ≤ 100 MB of training data.
 
 **The work is standardized so the lottery is fair.** Architecture, hyperparameters
 and step count are fixed by the task. The seed varies only the initialization and
@@ -290,7 +304,8 @@ instruction probe (`--probe`) and the local stats API.
 |---|---|---|
 | **1** | Spec + `matter-core`: keys, encoding, types, integer scoring, safety, challenges, proof-of-training block rules | this repo |
 | **2** | `matter-train`: the deterministic fixed-point nano trainer — CPU reference **done** | |
-| **2b** | GPU kernel matching the reference bit for bit; the back-dated test on real assay data | next |
+| **2b** | GPU kernel matching the reference bit for bit — **done**, verified on Ampere and Turing | |
+| **2c** | The back-dated test on real assay data | next |
 | **3** | `matter-node`: chain, storage, P2P, epochs, the book, the swarm runtime, light RPC |
 | **4** | Matter mining in **LIFEminer**, 3-step install, HiveOS |
 | **5** | Website dashboard and book reader on live node data; wallet app |

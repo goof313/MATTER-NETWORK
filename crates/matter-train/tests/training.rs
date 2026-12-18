@@ -38,7 +38,7 @@ fn spec_for(data: &Dataset, s: &str) -> NanoSpec {
     NanoSpec {
         task_id: seed("task"),
         seed: seed(s),
-        arch_id: ARCH_FP1024_H64,
+        arch_id: ARCH_FP1024_H16,
         hparam_id: HP_DEFAULT,
         data_hash: data.hash(),
         code_version: 1,
@@ -51,9 +51,9 @@ fn spec_for(data: &Dataset, s: &str) -> NanoSpec {
 fn training_is_bit_identical_when_repeated() {
     let d = dataset("det", 300, 1_000_000);
     let spec = spec_for(&d, "a");
-    let first = train(&d, &spec, ARCH_FP1024_H64, HP_DEFAULT).unwrap();
+    let first = train(&d, &spec, ARCH_FP1024_H16, HP_DEFAULT).unwrap();
     for _ in 0..3 {
-        let again = train(&d, &spec, ARCH_FP1024_H64, HP_DEFAULT).unwrap();
+        let again = train(&d, &spec, ARCH_FP1024_H16, HP_DEFAULT).unwrap();
         assert_eq!(first, again, "training must be reproducible or the chain splits");
         assert_eq!(first.hash(), again.hash());
     }
@@ -62,8 +62,8 @@ fn training_is_bit_identical_when_repeated() {
 #[test]
 fn a_different_seed_gives_a_different_nano() {
     let d = dataset("det", 300, 1_000_000);
-    let a = train(&d, &spec_for(&d, "a"), ARCH_FP1024_H64, HP_DEFAULT).unwrap();
-    let b = train(&d, &spec_for(&d, "b"), ARCH_FP1024_H64, HP_DEFAULT).unwrap();
+    let a = train(&d, &spec_for(&d, "a"), ARCH_FP1024_H16, HP_DEFAULT).unwrap();
+    let b = train(&d, &spec_for(&d, "b"), ARCH_FP1024_H16, HP_DEFAULT).unwrap();
     assert_ne!(a.hash(), b.hash(), "the seed must actually drive the result");
     // The weights hash must look like a fresh draw, or difficulty means nothing.
     assert_ne!(a.hash()[..4], b.hash()[..4]);
@@ -72,9 +72,12 @@ fn a_different_seed_gives_a_different_nano() {
 #[test]
 fn weights_encoding_is_canonical() {
     let d = dataset("det", 200, 1_000_000);
-    let w = train(&d, &spec_for(&d, "a"), ARCH_FP1024_H64, HP_DEFAULT).unwrap();
+    let w = train(&d, &spec_for(&d, "a"), ARCH_FP1024_H16, HP_DEFAULT).unwrap();
     assert_eq!(w.encode(), w.clone().encode());
-    assert_eq!(w.encode().len(), 8 + w.params() * 4);
+    assert_eq!(w.encode().len(), 8 + w.w1.len() * 2 + (w.b1.len() + w.w2.len() + 1) * 4);
+    // The layer must stay inside a GPU's shared memory, or mining cards with weak
+    // random memory access are crippled — that is the point of the int16 layout.
+    assert!(matter_train::shared_bytes(w.arch) <= 48 << 10, "weights must fit in 48 KB of shared memory");
     // One changed weight changes the proof.
     let mut t = w.clone();
     t.w1[1234] = t.w1[1234].wrapping_add(1);
@@ -90,17 +93,18 @@ fn a_nano_actually_learns_the_relationship() {
     let (tr, sc) = (d.clone(), dataset("learn-holdout", 200, cutoff + 1));
     // The holdout shares the same truth only if drawn from the same generator,
     // so score in-distribution here and leave the hard case to the demo.
-    let w = train(&tr, &spec_for(&tr, "a"), ARCH_FP1024_H64, HP_DEFAULT).unwrap();
+    let w = train(&tr, &spec_for(&tr, "a"), ARCH_FP1024_H16, HP_DEFAULT).unwrap();
     let preds = predict_all(&w, &tr);
     let truth: Vec<i32> = tr.rows.iter().map(|r| r.value).collect();
     let rho = matter_core::spearman_scaled(&preds, &truth).unwrap();
     assert!(rho > 500_000, "a trained nano should correlate well with what it learned: {rho}");
     // An untrained nano should not.
+    let a = arch(ARCH_FP1024_H16).unwrap();
     let blank = Weights {
-        arch: arch(ARCH_FP1024_H64).unwrap(),
-        w1: vec![0; 1024 * 64],
-        b1: vec![0; 64],
-        w2: vec![0; 64],
+        arch: a,
+        w1: vec![0; a.n_in as usize * a.n_hidden as usize],
+        b1: vec![0; a.n_hidden as usize],
+        w2: vec![0; a.n_hidden as usize],
         b2: 0,
     };
     assert_eq!(blank.predict(&tr.rows[0].bits), 0);
@@ -110,7 +114,7 @@ fn a_nano_actually_learns_the_relationship() {
 #[test]
 fn prediction_does_not_depend_on_call_order() {
     let d = dataset("pure", 100, 1_000_000);
-    let w = train(&d, &spec_for(&d, "a"), ARCH_FP1024_H64, HP_DEFAULT).unwrap();
+    let w = train(&d, &spec_for(&d, "a"), ARCH_FP1024_H16, HP_DEFAULT).unwrap();
     let forward: Vec<i32> = d.rows.iter().map(|r| w.predict(&r.bits)).collect();
     let backward: Vec<i32> = d.rows.iter().rev().map(|r| w.predict(&r.bits)).collect();
     assert_eq!(forward, backward.into_iter().rev().collect::<Vec<_>>());
@@ -129,29 +133,29 @@ fn training_on_the_answers_is_caught_by_the_rerun() {
     let declared = spec_for(&honest, "x");
     let mut actual = declared;
     actual.data_hash = contaminated.hash();
-    let cheat = train(&contaminated, &actual, ARCH_FP1024_H64, HP_DEFAULT).unwrap();
-    let rerun = train(&honest, &declared, ARCH_FP1024_H64, HP_DEFAULT).unwrap();
+    let cheat = train(&contaminated, &actual, ARCH_FP1024_H16, HP_DEFAULT).unwrap();
+    let rerun = train(&honest, &declared, ARCH_FP1024_H16, HP_DEFAULT).unwrap();
     assert_ne!(cheat.hash(), rerun.hash(), "contamination must be detectable");
 
     // And a nano cannot even be trained against data it did not declare.
-    assert_eq!(train(&contaminated, &declared, ARCH_FP1024_H64, HP_DEFAULT), Err(TrainErr::DataHashMismatch));
+    assert_eq!(train(&contaminated, &declared, ARCH_FP1024_H16, HP_DEFAULT), Err(TrainErr::DataHashMismatch));
 }
 
 #[test]
 fn bad_input_is_refused_rather_than_guessed_at() {
     let d = dataset("bad", 50, 1_000_000);
     assert_eq!(train(&d, &spec_for(&d, "a"), 999, HP_DEFAULT), Err(TrainErr::UnknownArch));
-    assert_eq!(train(&d, &spec_for(&d, "a"), ARCH_FP1024_H64, 999), Err(TrainErr::UnknownHParams));
+    assert_eq!(train(&d, &spec_for(&d, "a"), ARCH_FP1024_H16, 999), Err(TrainErr::UnknownHParams));
     let empty = Dataset { n_bits: BITS, rows: vec![] };
     let mut spec = spec_for(&d, "a");
     spec.data_hash = empty.hash();
-    assert_eq!(train(&empty, &spec, ARCH_FP1024_H64, HP_DEFAULT), Err(TrainErr::EmptyDataset));
+    assert_eq!(train(&empty, &spec, ARCH_FP1024_H16, HP_DEFAULT), Err(TrainErr::EmptyDataset));
     // A fingerprint bit outside the architecture's input range.
     let mut wide = d.clone();
     wide.rows[0].bits.push(BITS + 5);
     let mut spec = spec_for(&d, "a");
     spec.data_hash = wide.hash();
-    assert_eq!(train(&wide, &spec, ARCH_FP1024_H64, HP_DEFAULT), Err(TrainErr::BitOutOfRange));
+    assert_eq!(train(&wide, &spec, ARCH_FP1024_H16, HP_DEFAULT), Err(TrainErr::BitOutOfRange));
 }
 
 // ---------------------------------------------------------------- data handling
