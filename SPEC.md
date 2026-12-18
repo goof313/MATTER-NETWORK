@@ -289,7 +289,8 @@ instruction probe (`--probe`) and the local stats API.
 | Phase | Deliverable | |
 |---|---|---|
 | **1** | Spec + `matter-core`: keys, encoding, types, integer scoring, safety, challenges, proof-of-training block rules | this repo |
-| **2** | `matter-train`: the deterministic fixed-point nano trainer. Back-dated binding test on one GPU, proving re-run and scoring hold on real data | next |
+| **2** | `matter-train`: the deterministic fixed-point nano trainer — CPU reference **done** | |
+| **2b** | GPU kernel matching the reference bit for bit; the back-dated test on real assay data | next |
 | **3** | `matter-node`: chain, storage, P2P, epochs, the book, the swarm runtime, light RPC |
 | **4** | Matter mining in **LIFEminer**, 3-step install, HiveOS |
 | **5** | Website dashboard and book reader on live node data; wallet app |

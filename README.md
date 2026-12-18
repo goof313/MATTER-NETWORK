@@ -56,6 +56,10 @@ security is denominated in science done.
 
 ```
 SPEC.md                  the design
+crates/matter-train/     the nano trainer — integer-only, identical on every machine
+  src/lib.rs             fixed-point training, dataset handling, CSV loader
+  src/prng.rs            seed-derived randomness
+  src/bin/matter-train.rs  demo, bench, mine, real-data run
 crates/matter-core/      the rules, as code
   src/keys.rs            ML-DSA-65 keys, deterministic signatures, matter1 addresses
   src/codec.rs           canonical encoding — one value, one byte string, one id
@@ -72,15 +76,44 @@ crates/matter-core/      the rules, as code
 
 ```
 cargo test --release
-cargo run --release --bin matter-vectors
+cargo run --release --bin matter-train demo     # the whole mechanism, end to end
+cargo run --release --bin matter-train bench    # one nano against the 60 s CPU bound
+cargo run --release --bin matter-train mine 64  # proof of training at low difficulty
 ```
+
+`demo` trains a swarm against a back-dated split, scores and pays it exactly as a
+node would, then proves the two properties the consensus rests on: re-training a
+spec reproduces it bit for bit, and a miner who secretly trains on the answers is
+caught because the honest re-run of their declared data gives different weights.
+
+To run it on a real assay table:
+
+```
+cargo run --release --bin matter-train real assays.csv 1767225600 8
+```
+
+CSV is `id,bits_hex,value_q16,published_unix`. Fingerprints are produced
+off-chain by a pinned tool and the dataset hash covers them, so **no node needs a
+chemistry toolkit to verify a finding** and consensus never depends on one.
+
+## Measured so far
+
+| | |
+|---|---|
+| One nano trained | **125 ms** on one CPU core — 480× inside the 60 s verification bound |
+| Nano size | 65,665 parameters, 256 KB of weights, a **104-byte** spec |
+| Inference | 2.3 µs per molecule, which is what a released nano costs a node |
+| Determinism | bit-identical across repeats **and across optimisation levels** |
+| Learns | Spearman ≈ 0.87 on rows published after the cutoff, with chemistry drift |
+| Find vs verify | thousands of trainings to find a block, one to check it |
 
 ## Roadmap
 
 | Phase | Deliverable | |
 |---|---|---|
 | 1 | Spec + `matter-core` | **done** |
-| 2 | `matter-train`: the deterministic fixed-point nano trainer; back-dated binding test on one GPU | next |
+| 2 | `matter-train`: the deterministic fixed-point nano trainer | **done (CPU reference)** |
+| 2b | GPU kernel matching the reference bit for bit; real assay data | next |
 | 3 | `matter-node`: chain, storage, P2P, epochs, the book, the swarm runtime, light RPC | |
 | 4 | Matter mining in LIFEminer, 3-step install, HiveOS | |
 | 5 | Website dashboard and book reader on live node data; wallet app | |

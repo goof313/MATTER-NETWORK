@@ -1,0 +1,8 @@
+# Matter nano training vectors v1
+dataset hash f18d481e56d8e3c9ac6e506b756a763bafbf0c3fad1b79957eb3557ca1358d26
+split train 365 scored 135
+train hash 033e2e6bd52e559f33310922bd528370766fd70b943d61138b302e2f4880dc6e
+nano 0 weights c260cfaef8cc86929eb330021f94340f4dc92a5226058ae2991ac523aa97ff1a params 65665 spearman 486753 top20 8
+nano 1 weights 2b9184a82679e531348347228934d362cf3992fb5d30ba5a0bdfe9df53f18a12 params 65665 spearman 427900 top20 6
+nano 2 weights e31bc2e11041a4ef81f6fd951a67d30cfe77ef9618ceeaeafd94ce5244c5fa12 params 65665 spearman 476330 top20 8
+score_scale 1000000
