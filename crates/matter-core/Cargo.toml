@@ -1,0 +1,11 @@
+[package]
+name = "matter-core"
+description = "Matter Network core: ML-DSA keys and addresses, canonical encoding, task/nano/finding types, deterministic integer scoring, challenge settlement."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sha3 = "0.10"
+ml-dsa = "0.1.3"

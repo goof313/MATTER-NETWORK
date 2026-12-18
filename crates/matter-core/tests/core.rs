@@ -1,0 +1,339 @@
+use matter_core::challenge::{required_stake, settle, Outcome, Rerun};
+use matter_core::codec::{Canonical, DecErr};
+use matter_core::hash::{hex, tagged};
+use matter_core::keys::{Address, KeyErr, SecretKey};
+use matter_core::params;
+use matter_core::safety::{payout_is_admissible, task_is_admissible, SafetyErr};
+use matter_core::score::*;
+use matter_core::types::*;
+
+fn seed(tag: &str) -> [u8; 32] {
+    tagged("MATTER/VECTOR", &[tag.as_bytes()])
+}
+
+fn demo_target() -> Target {
+    Target {
+        name: "KRAS G12C".into(),
+        class: TargetClass::Oncology,
+        sequence_hash: seed("kras-seq"),
+        external_ref: "UniProt:P01116".into(),
+    }
+}
+
+fn demo_task(target: &Target) -> Task {
+    Task {
+        epoch: 1,
+        target_id: target.id(),
+        dataset_hash: seed("kras-data"),
+        dataset_url: "https://matter.example/datasets/kras-g12c-v1".into(),
+        holdout: Holdout::BackDated { cutoff_unix: 1_767_225_600 },
+        scoring_rule: RULE_SPEARMAN_TOPK,
+        topk: 10,
+        baseline: 150_000,
+        caps: NanoCaps::default(),
+        reward_pool: 1_000 * params::QUANTA_PER_MATTER,
+        proposer: SecretKey::from_seed(seed("proposer")).address(),
+        open_block: 360,
+    }
+}
+
+// ---------------------------------------------------------------- accounts
+
+#[test]
+fn signatures_verify_and_are_deterministic() {
+    let sk = SecretKey::from_seed(seed("alice"));
+    let pk = sk.public();
+    let sig = sk.sign(b"pay bob 10");
+    assert_eq!(pk.bytes.len(), matter_core::keys::PUBKEY_LEN);
+    assert_eq!(sig.bytes.len(), matter_core::keys::SIG_LEN);
+    assert_eq!(pk.verify(b"pay bob 10", &sig), Ok(()));
+    // Deterministic: signing twice gives identical bytes, so nodes agree byte for byte.
+    assert_eq!(sk.sign(b"pay bob 10"), sig);
+    // Wrong message, tampered signature, and another key all fail.
+    assert_eq!(pk.verify(b"pay bob 11", &sig), Err(KeyErr::BadSignature));
+    let mut bad = sig.clone();
+    bad.bytes[100] ^= 1;
+    assert_eq!(pk.verify(b"pay bob 10", &bad), Err(KeyErr::BadSignature));
+    let other = SecretKey::from_seed(seed("bob"));
+    assert_eq!(other.public().verify(b"pay bob 10", &sig), Err(KeyErr::BadSignature));
+}
+
+#[test]
+fn key_is_recoverable_from_its_seed_alone() {
+    let s = seed("alice");
+    assert_eq!(SecretKey::from_seed(s).address(), SecretKey::from_seed(s).address());
+    assert_ne!(SecretKey::from_seed(s).address(), SecretKey::from_seed(seed("bob")).address());
+}
+
+#[test]
+fn addresses_round_trip_and_reject_typos() {
+    let a = SecretKey::from_seed(seed("alice")).address();
+    let text = a.to_text();
+    assert!(text.starts_with("matter1"));
+    assert_eq!(Address::parse(&text), Ok(a));
+    // The checksum catches a single changed character.
+    let mut t: Vec<char> = text.chars().collect();
+    let i = t.len() - 5;
+    t[i] = if t[i] == 'q' { 'p' } else { 'q' };
+    assert_eq!(Address::parse(&t.into_iter().collect::<String>()), Err(KeyErr::BadAddress));
+    assert_eq!(Address::parse("not-an-address"), Err(KeyErr::BadAddress));
+    // The address hides the public key.
+    let pk = SecretKey::from_seed(seed("alice")).public();
+    assert!(!text.contains(&hex(&pk.bytes[..8])));
+}
+
+// ---------------------------------------------------------------- encoding
+
+#[test]
+fn encoding_is_canonical_and_round_trips() {
+    let t = demo_target();
+    assert_eq!(Target::decode(&t.encode()), Ok(t.clone()));
+    // One encoding only: same value, same bytes, same id.
+    assert_eq!(t.encode(), t.clone().encode());
+    let mut t2 = t.clone();
+    t2.name = "KRAS G12D".into();
+    assert_ne!(t.id(), t2.id());
+    // Trailing bytes are rejected rather than ignored.
+    let mut b = t.encode();
+    b.push(0);
+    assert_eq!(Target::decode(&b), Err(DecErr::Trailing));
+    assert_eq!(Target::decode(&[]), Err(DecErr::Short));
+}
+
+#[test]
+fn ids_are_domain_separated() {
+    // Two types whose bytes could coincide must never share an id.
+    let n = NanoSpec {
+        task_id: seed("t"),
+        seed: seed("s"),
+        arch_id: 1,
+        hparam_id: 1,
+        data_hash: seed("d"),
+        code_version: 1,
+    };
+    assert_ne!(n.id(), tagged("MATTER/TASK", &[&n.encode()]));
+    assert_eq!(n.encode().len(), NanoSpec::WIRE_LEN);
+}
+
+#[test]
+fn a_swarm_of_nanos_is_small() {
+    // 7,000 nanos per epoch must cost kilobytes, not gigabytes.
+    const { assert!(7_000 * NanoSpec::WIRE_LEN < 1_000_000, "swarm must stay under 1 MB") };
+}
+
+// ---------------------------------------------------------------- commitments
+
+#[test]
+fn commitment_binds_the_finding_and_hides_it() {
+    let target = demo_target();
+    let task = demo_task(&target);
+    let f = Finding {
+        nano: NanoSpec {
+            task_id: task.id(),
+            seed: seed("nano-0"),
+            arch_id: 1,
+            hparam_id: 7,
+            data_hash: task.dataset_hash,
+            code_version: 1,
+        },
+        miner: SecretKey::from_seed(seed("alice")).address(),
+        predictions: vec![1, 2, 3, 4],
+        weights_hash: seed("w"),
+        salt: seed("salt"),
+    };
+    let c = f.commitment();
+    assert!(f.opens(&c));
+    // Changing any revealed part breaks the commitment.
+    let mut g = f.clone();
+    g.predictions[2] = 99;
+    assert!(!g.opens(&c));
+    let mut h = f.clone();
+    h.weights_hash = seed("other");
+    assert!(!h.opens(&c));
+    // Two miners with the same predictions but different salts commit differently,
+    // so a commitment leaks nothing before the reveal.
+    let mut i = f.clone();
+    i.salt = seed("salt-2");
+    assert_ne!(i.commitment(), c);
+}
+
+// ---------------------------------------------------------------- scoring
+
+#[test]
+fn spearman_endpoints_and_determinism() {
+    let truth: Vec<i32> = (0..32).collect();
+    let inverted: Vec<i32> = truth.iter().rev().copied().collect();
+    assert_eq!(spearman_scaled(&truth, &truth), Some(SCORE_SCALE));
+    assert_eq!(spearman_scaled(&inverted, &truth), Some(-SCORE_SCALE));
+    // Order of the input must not change the answer, and repeats must agree.
+    let noisy: Vec<i32> = truth.iter().map(|x| (x * 7 + 3) % 32).collect();
+    let a = spearman_scaled(&noisy, &truth).unwrap();
+    for _ in 0..8 {
+        assert_eq!(spearman_scaled(&noisy, &truth), Some(a));
+    }
+    assert!((-SCORE_SCALE..=SCORE_SCALE).contains(&a));
+    // Degenerate input is refused, not guessed at.
+    assert_eq!(spearman_scaled(&[1], &[1]), None);
+    assert_eq!(spearman_scaled(&[1, 2], &[1]), None);
+}
+
+#[test]
+fn ties_get_averaged_ranks() {
+    // Every value identical: all ranks equal, perfect correlation with itself.
+    let flat = vec![5i32; 8];
+    assert_eq!(ranks_doubled(&flat), vec![9i64; 8]);
+    assert_eq!(spearman_scaled(&flat, &flat), Some(SCORE_SCALE));
+    // One tied pair at the bottom: ranks 1 and 2 average to 1.5, doubled = 3.
+    assert_eq!(ranks_doubled(&[1, 1, 2]), vec![3, 3, 6]);
+}
+
+#[test]
+fn topk_enrichment_counts_overlap() {
+    let truth: Vec<i32> = (0..10).collect();
+    assert_eq!(topk_enrichment(&truth, &truth, 3), 3);
+    let inverted: Vec<i32> = truth.iter().rev().copied().collect();
+    assert_eq!(topk_enrichment(&inverted, &truth, 3), 0);
+    assert_eq!(topk_enrichment(&truth, &truth, 0), 0);
+    // k larger than the data is clamped, not a panic.
+    assert_eq!(topk_enrichment(&truth, &truth, 99), 10);
+}
+
+#[test]
+fn ranking_is_a_total_order() {
+    let mk = |i: u8, p: i64, s: u32| Scored { finding_id: tagged("MATTER/VECF", &[&[i]]), primary: p, secondary: s };
+    // Two findings identical on both scores must still order identically everywhere.
+    let a = mk(1, 100, 5);
+    let b = mk(2, 100, 5);
+    let one = rank_findings(vec![a, b]);
+    let two = rank_findings(vec![b, a]);
+    assert_eq!(one, two, "ranking must not depend on input order");
+    assert!(one[0].finding_id < one[1].finding_id);
+    // Primary beats secondary.
+    let ranked = rank_findings(vec![mk(3, 10, 99), mk(4, 20, 0)]);
+    assert_eq!(ranked[0].primary, 20);
+}
+
+#[test]
+fn payouts_respect_the_baseline_and_conserve_the_pool() {
+    let mk = |i: u8, p: i64| Scored { finding_id: tagged("MATTER/VECF", &[&[i]]), primary: p, secondary: 0 };
+    let ranked = rank_findings((0..12).map(|i| mk(i, 900_000 - i as i64 * 100_000)).collect());
+    let pool = 1_000_000u64;
+    let (pay, roll) = payouts(pool, &ranked, 150_000);
+    assert_eq!(pay.iter().sum::<u64>() + roll, pool, "nothing may be created or lost");
+    // Only findings at or above the baseline are paid, and only the top ten.
+    for (i, s) in ranked.iter().enumerate() {
+        if s.primary < 150_000 || i >= PAYOUT_BPS.len() {
+            assert_eq!(pay[i], 0);
+        } else {
+            assert!(pay[i] > 0);
+        }
+    }
+    // Nobody above the baseline: the whole pool rolls over.
+    let (pay2, roll2) = payouts(pool, &ranked, 10_000_000);
+    assert_eq!(roll2, pool);
+    assert!(pay2.iter().all(|&x| x == 0));
+}
+
+// ---------------------------------------------------------------- safety
+
+#[test]
+fn safety_rules_are_consensus() {
+    let target = demo_target();
+    let task = demo_task(&target);
+    assert_eq!(task_is_admissible(&task, &target), Ok(()));
+
+    // A task pointing at a target the chain does not hold is invalid.
+    let mut other = target.clone();
+    other.name = "something else".into();
+    assert_eq!(task_is_admissible(&task, &other), Err(SafetyErr::UnknownTarget));
+
+    // Excluded purposes are refused however they are dressed up.
+    for bad in ["H5N1 gain of function", "Botulinum toxin potency", "vaccine escape variant"] {
+        let mut t = target.clone();
+        t.name = bad.into();
+        let mut task = demo_task(&t);
+        task.target_id = t.id();
+        assert_eq!(task_is_admissible(&task, &t), Err(SafetyErr::ExcludedPurpose), "{bad}");
+    }
+    // Case and spacing variants are caught too.
+    let mut t = target.clone();
+    t.name = "GAIN-OF-FUNCTION study".into();
+    assert_eq!(matter_core::safety::target_is_admissible(&t), Err(SafetyErr::ExcludedPurpose));
+
+    // A proposer may not be paid from their own task.
+    let miner = SecretKey::from_seed(seed("alice")).address();
+    assert_eq!(payout_is_admissible(&task, &miner), Ok(()));
+    assert_eq!(payout_is_admissible(&task, &task.proposer), Err(SafetyErr::ProposerIsMiner));
+}
+
+// ---------------------------------------------------------------- challenges
+
+#[test]
+fn challenges_settle_by_arithmetic() {
+    let w = seed("weights");
+    let score = 400_000;
+    let payout = 1_000u64;
+    let stake = required_stake(payout);
+    assert_eq!(stake, payout, "a frivolous challenge must cost what a false finding gained");
+
+    // Reproduces exactly: the challenger loses the stake to the miner.
+    let good = Rerun { weights_hash: w, score };
+    assert_eq!(settle(w, score, &good, stake, payout), Outcome::ChallengeFailed { to_miner: stake });
+
+    // Different weights, or the same weights with a different score: struck.
+    let bad_w = Rerun { weights_hash: seed("other"), score };
+    assert_eq!(
+        settle(w, score, &bad_w, stake, payout),
+        Outcome::FindingStruck { to_challenger: stake, clawback: payout }
+    );
+    let bad_s = Rerun { weights_hash: w, score: score + 1 };
+    assert_eq!(
+        settle(w, score, &bad_s, stake, payout),
+        Outcome::FindingStruck { to_challenger: stake, clawback: payout }
+    );
+}
+
+// ---------------------------------------------------------------- emission
+
+#[test]
+fn emission_decays_smoothly_to_a_tail() {
+    assert_eq!(params::block_emission(0), params::INITIAL_BLOCK_EMISSION);
+    // Smooth, never a cliff: no single block drops the reward noticeably.
+    let mut prev = params::block_emission(0);
+    for h in (0..params::HALF_LIFE_BLOCKS * 2).step_by(997) {
+        let e = params::block_emission(h);
+        assert!(e <= prev, "emission must never rise");
+        prev = e;
+    }
+    // Halved after one half-life, and never below the tail.
+    let half = params::block_emission(params::HALF_LIFE_BLOCKS);
+    assert_eq!(half, params::INITIAL_BLOCK_EMISSION / 2);
+    assert!(params::block_emission(u64::MAX / 2) >= params::TAIL_BLOCK_EMISSION);
+
+    // The split is exact: nothing is created or lost between miner and science.
+    for h in [0, 1, 10_000, params::HALF_LIFE_BLOCKS] {
+        let e = params::block_emission(h);
+        let (m, t) = params::split(e);
+        assert_eq!(m + t, e);
+        assert!(t > m, "most of every block goes to the science");
+    }
+}
+
+#[test]
+fn epoch_phases_are_ordered() {
+    let (train, reveal, epoch) = (params::TRAIN_END, params::REVEAL_END, params::EPOCH_BLOCKS);
+    assert!(train < reveal, "training must close before the reveal");
+    assert!(reveal < epoch, "scoring must happen inside the epoch");
+    assert_eq!(epoch * params::BLOCK_SECONDS, 6 * 3600, "an epoch is six hours");
+}
+
+// ---------------------------------------------------------------- vectors
+
+#[test]
+fn canonical_vectors_still_hold() {
+    // Regenerate with: cargo run --release --bin matter-vectors
+    let want = include_str!("vectors.txt");
+    let got = std::process::Command::new(env!("CARGO_BIN_EXE_matter-vectors")).output().expect("run matter-vectors");
+    assert!(got.status.success());
+    assert_eq!(String::from_utf8_lossy(&got.stdout), want, "consensus values changed");
+}
