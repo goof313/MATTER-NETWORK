@@ -11,10 +11,12 @@
 
 pub mod chain;
 pub mod kv;
+pub mod net;
 pub mod state;
 pub mod store;
 
 pub use chain::{apply_block, close_epoch, genesis, settle_with, Block, ChainErr, TxErr, Verdict};
 pub use kv::{apply_writes, Kv, MemKv, Overlay, Table};
-pub use store::DiskKv;
+pub use net::{Datasets, NodeChain};
 pub use state::{Account, State};
+pub use store::DiskKv;

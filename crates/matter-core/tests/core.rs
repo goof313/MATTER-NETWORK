@@ -440,7 +440,8 @@ fn epoch_phases_are_ordered() {
     assert!(submit < epoch, "scoring must happen inside the epoch");
     assert_eq!(epoch * params::BLOCK_SECONDS, 6 * 3600, "an epoch is six hours");
     // A block's swarm must stay small enough to record every one of them.
-    assert!(params::MAX_SWARM_PER_BLOCK as usize * NanoSpec::WIRE_LEN < 1_000_000);
+    let (cap, wire) = (params::MAX_SWARM_PER_BLOCK, NanoSpec::WIRE_LEN);
+    assert!(cap * wire < 1_000_000, "a full swarm stays under a megabyte: {} bytes", cap * wire);
 }
 
 // ---------------------------------------------------------------- vectors

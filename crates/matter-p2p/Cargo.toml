@@ -1,0 +1,11 @@
+[package]
+name = "matter-p2p"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+matter-core = { path = "../matter-core" }
+tokio = { version = "1", features = ["net", "rt", "rt-multi-thread", "sync", "time", "io-util", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }

@@ -94,6 +94,15 @@ impl<K: Kv> State<'_, K> {
         self.kv.put(Table::HeightIndex, &be(h.height), &id);
     }
 
+    /// Keep a block's body so this node can serve it to peers.
+    pub fn put_body(&mut self, id: &Hash32, encoded: &[u8]) {
+        self.kv.put(Table::Bodies, id, encoded);
+    }
+
+    pub fn body(&self, id: &Hash32) -> Option<Vec<u8>> {
+        self.kv.get(Table::Bodies, id)
+    }
+
     pub fn header_at(&self, height: u64) -> Option<BlockHeader> {
         let id = self.kv.get(Table::HeightIndex, &be(height))?;
         let raw = self.kv.get(Table::Headers, &id)?;
@@ -153,11 +162,7 @@ impl<K: Kv> State<'_, K> {
     // ---------------- pools, reveals, payouts
 
     pub fn pool(&self, epoch: u64) -> u64 {
-        self.kv
-            .get(Table::Pools, &be(epoch))
-            .and_then(|v| v.try_into().ok())
-            .map(u64::from_be_bytes)
-            .unwrap_or(0)
+        self.kv.get(Table::Pools, &be(epoch)).and_then(|v| v.try_into().ok()).map(u64::from_be_bytes).unwrap_or(0)
     }
 
     pub fn add_pool(&mut self, epoch: u64, amount: u64) {
@@ -187,11 +192,7 @@ impl<K: Kv> State<'_, K> {
     }
 
     pub fn payout(&self, finding_id: &Hash32) -> u64 {
-        self.kv
-            .get(Table::Payouts, finding_id)
-            .and_then(|v| v.try_into().ok())
-            .map(u64::from_be_bytes)
-            .unwrap_or(0)
+        self.kv.get(Table::Payouts, finding_id).and_then(|v| v.try_into().ok()).map(u64::from_be_bytes).unwrap_or(0)
     }
 
     pub fn set_payout(&mut self, finding_id: &Hash32, amount: u64) {

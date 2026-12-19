@@ -110,6 +110,10 @@ impl<'a> Dec<'a> {
     pub fn u16(&mut self) -> Result<u16, DecErr> {
         Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap()))
     }
+    /// Exactly `n` bytes, with no length prefix.
+    pub fn bytes_n(&mut self, n: usize) -> Result<Vec<u8>, DecErr> {
+        Ok(self.take(n)?.to_vec())
+    }
     pub fn bytes(&mut self) -> Result<Vec<u8>, DecErr> {
         let n = self.u32()? as usize;
         Ok(self.take(n)?.to_vec())

@@ -140,5 +140,38 @@ nanos until one's weights hash beats the target, submits a swarm, reveals the
 answers and pays out by rank. `status` prints the tip, the open task, the pool,
 the book and your balance.
 
-Peer-to-peer gossip is the next stage; today the node runs a chain locally,
-which is what proves the rules hold end to end.
+## Joining a network
+
+A node finds the network by four routes, and no seed server is involved in any
+of them:
+
+1. a peer address given with `--peer`
+2. the peers it met last run, remembered in `peers.txt`
+3. a beacon on the local network, so two machines on the same LAN find each
+   other in seconds with no configuration
+4. peer exchange — once any one peer is reached, the rest are learned from it
+
+```
+# start a new network
+matter-node init ~/.matter
+matter-node run  ~/.matter
+
+# join one: use that network's authority address, which its own init printed
+matter-node init ~/.matter --authority matter1...
+matter-node run  ~/.matter --peer 203.0.113.7:30333
+```
+
+The genesis block is a pure function of the authority address, and its id is the
+network's identity. Two nodes that disagree about it cannot complete a
+handshake, so there is no way to be quietly fed another chain's history — you
+find out at the first connection rather than at the first bad block.
+
+Set `MATTER_LOG=1` to see what the network layer is doing.
+
+### What a node does with a block it receives
+
+It retrains the nano. A block claims that training one particular nano produced
+weights hashing below the target; the only way to check that is to train it
+again and compare, which takes about 38 ms however many attempts the miner
+needed. A block whose dataset this node does not hold cannot be checked, so it
+is held rather than accepted, and the sender is not blamed for it.

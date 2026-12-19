@@ -246,3 +246,14 @@ fn canonical_vectors_still_hold() {
     assert!(got.status.success());
     assert_eq!(String::from_utf8_lossy(&got.stdout), want, "trained weights changed");
 }
+
+#[test]
+fn a_dataset_published_as_csv_comes_back_identical() {
+    // A node that posts a task publishes its data; every other node reloads it
+    // and must get the same dataset, because the chain commits to its hash.
+    let d = matter_train::synth::dataset([7u8; 32], 300, 999_200);
+    let back = matter_train::Dataset::from_csv(&d.to_csv(), matter_train::synth::BITS).expect("reloads");
+    assert_eq!(back.hash(), d.hash(), "the reloaded dataset hashes the same");
+    assert_eq!(back.rows.len(), d.rows.len());
+    assert_eq!(back.rows[0].bits, d.rows[0].bits, "and the bits survive the hex round trip");
+}

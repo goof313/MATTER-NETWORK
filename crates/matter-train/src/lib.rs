@@ -125,6 +125,23 @@ impl Dataset {
     ///
     /// Fingerprints are produced off-chain by a pinned tool and the dataset hash
     /// covers them, so no node needs a chemistry toolkit to verify a finding.
+    /// Write the dataset in the same CSV form `from_csv` reads, so a node that
+    /// posts a task can publish exactly the data the chain commits to. Round
+    /// trips bit for bit: the hash of the reloaded dataset is the same.
+    pub fn to_csv(&self) -> String {
+        let bytes = self.n_bits.div_ceil(8) as usize;
+        let mut out = String::from("id,bits_hex,value_q16,published_unix\n");
+        for (i, r) in self.rows.iter().enumerate() {
+            let mut buf = vec![0u8; bytes];
+            for &b in &r.bits {
+                buf[(b / 8) as usize] |= 0x80 >> (b % 8);
+            }
+            let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+            out.push_str(&format!("{i},{hex},{},{}\n", r.value, r.published_unix));
+        }
+        out
+    }
+
     pub fn from_csv(text: &str, n_bits: u32) -> Result<Dataset, LoadErr> {
         let mut rows = Vec::new();
         let mut lines = text.lines().filter(|l| !l.trim().is_empty());

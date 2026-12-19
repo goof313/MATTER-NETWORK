@@ -29,7 +29,7 @@ pub mod score;
 pub mod tx;
 pub mod types;
 
-pub use block::{check_pot, next_difficulty, pot_seed, target_from_difficulty, BlockHeader, Difficulty};
+pub use block::{check_pot, next_difficulty, pot_seed, target_from_difficulty, Block, BlockHeader, Difficulty};
 pub use codec::Canonical;
 pub use hash::{hex, tagged, Hash32};
 pub use keys::{Address, PublicKey, SecretKey, Signature};
@@ -46,7 +46,17 @@ pub mod params {
     /// Nanos are accepted into the epoch up to this block; scoring happens here.
     pub const SUBMIT_END: u64 = 330;
     /// The most nano specs one block may carry as its swarm.
-    pub const MAX_SWARM_PER_BLOCK: u32 = 7_000;
+    pub const MAX_SWARM_PER_BLOCK: usize = 7_000;
+    /// The most transactions one block may carry. Each costs 5,261 bytes of
+    /// post-quantum key and signature, so this is a bandwidth bound as much as
+    /// a compute one.
+    pub const MAX_TXS_PER_BLOCK: usize = 4_000;
+    /// Credited to the chain's authority at genesis, so it can post targets and
+    /// tasks and fund the first miners. This is part of the genesis definition
+    /// and therefore the same on every node: a node that used a different figure
+    /// would compute a different genesis id and could not connect. Mainnet sets
+    /// it to zero — there is no premine.
+    pub const GENESIS_FAUCET: u64 = 1_000_000 * QUANTA_PER_MATTER;
     /// Smallest unit of MATTER; 1 MATTER = 1e8 quanta.
     pub const QUANTA_PER_MATTER: u64 = 100_000_000;
     /// Initial emission per block, in quanta (50 MATTER).

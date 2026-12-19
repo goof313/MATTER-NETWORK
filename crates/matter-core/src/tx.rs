@@ -12,22 +12,34 @@
 use crate::codec::{Canonical, Dec, DecErr, Enc};
 use crate::hash::Hash32;
 use crate::keys::{Address, KeyErr, PublicKey, Signature};
-use crate::types::{Finding, Task};
+use crate::types::{Finding, Target, Task};
 
 /// What a transaction asks the chain to do.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TxKind {
     /// Move MATTER from the signer to `to`.
-    Transfer { to: Address, amount: u64 },
+    Transfer {
+        to: Address,
+        amount: u64,
+    },
     /// Open a task for an epoch. Only the task authority may do this.
+    /// Put a target on the chain. A task names a target by id, so the target
+    /// must itself be on the chain or nobody else could check the task.
+    PostTarget(Box<Target>),
     PostTask(Box<Task>),
     /// Submit a trained nano for the open task.
     SubmitNano(Box<Finding>),
     /// Stake against a finding. Settled by re-running it, never by a vote.
-    Challenge { finding_id: Hash32, stake: u64 },
+    Challenge {
+        finding_id: Hash32,
+        stake: u64,
+    },
     /// Publish an epoch's scored values once submissions close. Checked against
     /// the task's commitment, so anyone may post it and nobody can forge it.
-    RevealHoldout { epoch: u64, values: Vec<i32> },
+    RevealHoldout {
+        epoch: u64,
+        values: Vec<i32>,
+    },
 }
 
 impl TxKind {
@@ -35,6 +47,7 @@ impl TxKind {
         match self {
             TxKind::Transfer { .. } => 1,
             TxKind::PostTask(_) => 2,
+            TxKind::PostTarget(_) => 6,
             TxKind::SubmitNano(_) => 3,
             TxKind::Challenge { .. } => 4,
             TxKind::RevealHoldout { .. } => 5,
@@ -62,6 +75,7 @@ impl Canonical for TxBody {
                 e.fixed(&to.0).u64(*amount);
             }
             TxKind::PostTask(t) => t.encode_into(e),
+            TxKind::PostTarget(t) => t.encode_into(e),
             TxKind::SubmitNano(f) => f.encode_into(e),
             TxKind::Challenge { finding_id, stake } => {
                 e.fixed(finding_id).u64(*stake);
@@ -154,6 +168,7 @@ impl Tx {
         let kind = match d.u8()? {
             1 => TxKind::Transfer { to: Address(d.hash32()?), amount: d.u64()? },
             2 => TxKind::PostTask(Box::new(Task::decode_from(&mut d)?)),
+            6 => TxKind::PostTarget(Box::new(Target::decode_from(&mut d)?)),
             3 => TxKind::SubmitNano(Box::new(Finding::decode_from(&mut d)?)),
             4 => TxKind::Challenge { finding_id: d.hash32()?, stake: d.u64()? },
             5 => TxKind::RevealHoldout { epoch: d.u64()?, values: d.i32s()? },

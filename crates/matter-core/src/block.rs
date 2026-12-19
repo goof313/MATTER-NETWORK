@@ -5,7 +5,7 @@
 //! Finding one takes thousands of trainings; proving it took exactly one, which
 //! is why any node on an ordinary CPU can check the whole chain.
 
-use crate::codec::{Canonical, Enc};
+use crate::codec::{Canonical, Dec, DecErr, Enc};
 use crate::hash::{tagged, Hash32};
 use crate::keys::Address;
 use crate::types::NanoSpec;
@@ -61,10 +61,15 @@ impl Canonical for BlockHeader {
 }
 
 impl BlockHeader {
-    pub fn decode(b: &[u8]) -> Result<Self, crate::codec::DecErr> {
-        use crate::codec::Dec;
+    pub fn decode(b: &[u8]) -> Result<Self, DecErr> {
         let mut d = Dec::new(b);
-        let h = BlockHeader {
+        let h = Self::decode_from(&mut d)?;
+        d.end()?;
+        Ok(h)
+    }
+
+    pub fn decode_from(d: &mut Dec) -> Result<Self, DecErr> {
+        Ok(BlockHeader {
             version: d.u16()?,
             prev: d.hash32()?,
             height: d.u64()?,
@@ -73,14 +78,12 @@ impl BlockHeader {
             task_id: d.hash32()?,
             miner: Address(d.hash32()?),
             nonce: d.u64()?,
-            nano: NanoSpec::decode_from(&mut d)?,
+            nano: NanoSpec::decode_from(d)?,
             weights_hash: d.hash32()?,
             tx_root: d.hash32()?,
             swarm_root: d.hash32()?,
             target: d.hash32()?,
-        };
-        d.end()?;
-        Ok(h)
+        })
     }
 }
 
@@ -174,4 +177,63 @@ pub fn next_difficulty(recent: &[(u64, Difficulty)]) -> Difficulty {
     let ideal = n * (n + 1) / 2 * TARGET_SPACING as u128;
     let next = avg_d.saturating_mul(ideal) / weighted.max(1);
     next.clamp(MIN_DIFFICULTY as u128, u64::MAX as u128) as u64
+}
+
+// ---------------------------------------------------------------- the block
+
+/// A block: its header, the transactions it carries, and the swarm of nano
+/// specs the miner trained on the way to finding it. The header commits to both
+/// by root, so a body can be checked against a header received on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub header: BlockHeader,
+    pub txs: Vec<crate::tx::Tx>,
+    /// Up to `MAX_SWARM_PER_BLOCK` nano specs the miner trained while searching.
+    pub swarm: Vec<crate::types::NanoSpec>,
+}
+
+impl Block {
+    pub fn id(&self) -> Hash32 {
+        self.header.id()
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = Enc::new();
+        e.fixed(&self.header.encode());
+        e.u32(self.txs.len() as u32);
+        for t in &self.txs {
+            e.bytes(&t.encode());
+        }
+        e.u32(self.swarm.len() as u32);
+        for s in &self.swarm {
+            e.fixed(&s.encode());
+        }
+        e.finish()
+    }
+
+    /// Decode a block. Counts are checked against the consensus caps before
+    /// anything is allocated, so a peer cannot ask for a huge allocation by
+    /// claiming a large count.
+    pub fn decode(b: &[u8]) -> Result<Self, DecErr> {
+        let mut d = Dec::new(b);
+        let header = BlockHeader::decode_from(&mut d)?;
+        let n = d.u32()? as usize;
+        if n > crate::params::MAX_TXS_PER_BLOCK {
+            return Err(DecErr::Bad);
+        }
+        let mut txs = Vec::with_capacity(n);
+        for _ in 0..n {
+            txs.push(crate::tx::Tx::decode(&d.bytes()?)?);
+        }
+        let m = d.u32()? as usize;
+        if m > crate::params::MAX_SWARM_PER_BLOCK {
+            return Err(DecErr::Bad);
+        }
+        let mut swarm = Vec::with_capacity(m);
+        for _ in 0..m {
+            swarm.push(crate::types::NanoSpec::decode_from(&mut d)?);
+        }
+        d.end()?;
+        Ok(Block { header, txs, swarm })
+    }
 }

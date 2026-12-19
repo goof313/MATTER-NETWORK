@@ -51,7 +51,7 @@ fn task_for(epoch: u64, proposer: Address, truth: &[i32]) -> Task {
 fn chain() -> MemKv {
     let mut kv = MemKv::default();
     let mut st = State::new(&mut kv);
-    genesis(&mut st, &key("authority").address(), 1_000_000 * params::QUANTA_PER_MATTER);
+    genesis(&mut st, &key("authority").address());
     st.put_target(&target());
     kv
 }
@@ -134,8 +134,12 @@ fn tx(sk: &SecretKey, nonce: u64, fee: u64, kind: TxKind) -> Tx {
 fn genesis_then_blocks_extend_the_chain() {
     let mut kv = chain();
     let miner = key("miner").address();
-    assert!(State::new(&mut kv).tip().is_none(), "a fresh chain has no tip");
-    for i in 0..3 {
+    // A fresh chain is not empty: it holds the genesis block, which is the
+    // agreed starting point and the network's identity.
+    let (gid, gh) = State::new(&mut kv).tip().expect("genesis is the first tip");
+    assert_eq!(gh, 0);
+    assert_eq!(gid, matter_node::chain::genesis_header(&key("authority").address()).id());
+    for i in 1..=3u64 {
         assert_eq!(mine(&mut kv, &miner, vec![]), Ok(()), "block {i}");
         assert_eq!(State::new(&mut kv).tip().unwrap().1, i);
     }
@@ -144,7 +148,7 @@ fn genesis_then_blocks_extend_the_chain() {
     let st = State::new(&mut kv);
     let mut expect_miner = 0u64;
     let mut expect_pool = 0u64;
-    for h in 0..3 {
+    for h in 1..=3 {
         let (m, p) = params::split(params::block_emission(h));
         expect_miner += m;
         expect_pool += p;
@@ -191,7 +195,7 @@ fn a_block_cannot_lie_about_its_contents_or_its_work() {
 
     // A swarm larger than a block may carry.
     let mut bad = b.clone();
-    bad.swarm = vec![b.header.nano; params::MAX_SWARM_PER_BLOCK as usize + 1];
+    bad.swarm = vec![b.header.nano; params::MAX_SWARM_PER_BLOCK + 1];
     bad.header.swarm_root = matter_core::swarm_root(&bad.swarm);
     assert_eq!(push(&mut kv, &bad, &w), Err(ChainErr::SwarmTooLarge));
 
@@ -235,7 +239,8 @@ fn transfers_move_money_once_and_only_once() {
         assert_eq!(st.account(&auth.address()).balance, before - amount - fee);
         assert_eq!(st.account(&auth.address()).nonce, 1);
         // The fee went to the miner on top of the block reward.
-        let (m, _) = params::split(params::block_emission(0));
+        // Mined blocks start at height 1: genesis is height 0 and pays nobody.
+        let (m, _) = params::split(params::block_emission(1));
         assert_eq!(st.account(&miner).balance, m + fee);
     }
 
@@ -269,7 +274,10 @@ fn a_rejected_block_changes_nothing() {
     let (b, w) = block_on(&mut kv, &miner, vec![good, replay], vec![]);
     assert!(push(&mut kv, &b, &w).is_err());
     assert_eq!(State::new(&mut kv).account(&bob).balance, 0, "a half-applied block would have paid bob");
-    assert_eq!(kv.scan(matter_node::Table::Accounts, b"").len(), snapshot.scan(matter_node::Table::Accounts, b"").len());
+    assert_eq!(
+        kv.scan(matter_node::Table::Accounts, b"").len(),
+        snapshot.scan(matter_node::Table::Accounts, b"").len()
+    );
 }
 
 // ---------------------------------------------------------------- tasks

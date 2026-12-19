@@ -9,10 +9,10 @@
 
 use matter_core::block::{check_pot, next_difficulty, BlockErr, Difficulty};
 use matter_core::codec::Canonical;
-use matter_core::hash::Hash32;
+use matter_core::hash::{tagged, Hash32};
 use matter_core::keys::Address;
 use matter_core::params;
-use matter_core::safety::{payout_is_admissible, task_is_admissible, SafetyErr};
+use matter_core::safety::{payout_is_admissible, target_is_admissible, task_is_admissible, SafetyErr};
 use matter_core::score::{payouts, rank_findings, spearman_scaled, topk_enrichment, Scored};
 use matter_core::types::{BookPage, Finding, Holdout, Label, NanoSpec, RULE_SPEARMAN_TOPK};
 use matter_core::{block, target_from_difficulty, BlockHeader, Tx, TxKind};
@@ -30,7 +30,10 @@ pub const CHALLENGE_SETTLE_DELAY: u64 = 10;
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ChainErr {
     /// The block does not build on this node's tip.
-    NotOnTip { expected_prev: Hash32, expected_height: u64 },
+    NotOnTip {
+        expected_prev: Hash32,
+        expected_height: u64,
+    },
     /// The header's epoch does not follow from its height.
     WrongEpoch,
     /// Timestamp goes backwards, or is too far in the future to be honest.
@@ -50,8 +53,14 @@ pub enum ChainErr {
 pub enum TxErr {
     BadSignature,
     /// Nonce is not the account's next one: a replay, or out of order.
-    BadNonce { expected: u64, got: u64 },
-    InsufficientFunds { need: u64, have: u64 },
+    BadNonce {
+        expected: u64,
+        got: u64,
+    },
+    InsufficientFunds {
+        need: u64,
+        have: u64,
+    },
     /// Only the task authority may post tasks.
     NotAuthority,
     /// A task already exists for that epoch, or the epoch has passed.
@@ -74,7 +83,9 @@ pub enum TxErr {
     RevealTooEarly,
     UnknownFinding,
     /// A challenge must stake exactly what the finding was paid.
-    WrongStake { expected: u64 },
+    WrongStake {
+        expected: u64,
+    },
     AlreadyChallenged,
     ChallengeWindowClosed,
     /// Scoring rule the chain does not implement.
@@ -87,14 +98,7 @@ impl From<TxErr> for ChainErr {
     }
 }
 
-/// A block as it travels: header, transactions, and the miner's swarm.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Block {
-    pub header: BlockHeader,
-    pub txs: Vec<Tx>,
-    /// Up to `MAX_SWARM_PER_BLOCK` nano specs the miner trained while searching.
-    pub swarm: Vec<NanoSpec>,
-}
+pub use matter_core::Block;
 
 /// The difficulty this chain requires at `height`, by LWMA over the last window.
 pub fn required_difficulty<K: Kv>(st: &State<K>, height: u64) -> Difficulty {
@@ -140,7 +144,8 @@ fn difficulty_of(h: &BlockHeader) -> Difficulty {
 /// Median of the last 11 block times, which a new block must exceed. One miner
 /// with a wrong clock cannot drag the chain's notion of time.
 pub fn median_past_time<K: Kv>(st: &State<K>, height: u64) -> u64 {
-    let mut times: Vec<u64> = (height.saturating_sub(11)..height).filter_map(|h| st.header_at(h)).map(|h| h.time_unix).collect();
+    let mut times: Vec<u64> =
+        (height.saturating_sub(11)..height).filter_map(|h| st.header_at(h)).map(|h| h.time_unix).collect();
     if times.is_empty() {
         return 0;
     }
@@ -169,7 +174,7 @@ pub fn apply_block<K: Kv>(
     if h.time_unix > now_unix + MAX_FUTURE_SECONDS || (h.height > 0 && h.time_unix <= median_past_time(st, h.height)) {
         return Err(ChainErr::BadTime);
     }
-    if b.swarm.len() > params::MAX_SWARM_PER_BLOCK as usize {
+    if b.swarm.len() > params::MAX_SWARM_PER_BLOCK {
         return Err(ChainErr::SwarmTooLarge);
     }
     if matter_core::tx_root(&b.txs) != h.tx_root || matter_core::swarm_root(&b.swarm) != h.swarm_root {
@@ -230,6 +235,14 @@ fn apply_tx<K: Kv>(st: &mut State<K>, tx: &Tx, h: &BlockHeader) -> Result<u64, T
 
     match &tx.body.kind {
         TxKind::Transfer { to, amount } => st.credit(to, *amount),
+
+        TxKind::PostTarget(t) => {
+            if st.authority() != Some(from) {
+                return Err(TxErr::NotAuthority);
+            }
+            target_is_admissible(t).map_err(TxErr::Safety)?;
+            st.put_target(t);
+        }
 
         TxKind::PostTask(t) => {
             if st.authority() != Some(from) {
@@ -320,7 +333,8 @@ pub fn close_epoch<K: Kv>(st: &mut State<K>, epoch: u64, height: u64) {
     };
 
     // Only submissions that predicted the right number of rows can be scored.
-    let findings: Vec<Finding> = st.epoch_nanos(epoch).into_iter().filter(|f| f.predictions.len() == truth.len()).collect();
+    let findings: Vec<Finding> =
+        st.epoch_nanos(epoch).into_iter().filter(|f| f.predictions.len() == truth.len()).collect();
     let scored: Vec<Scored> = findings
         .iter()
         .map(|f| Scored {
@@ -390,9 +404,59 @@ pub fn settle_with<K: Kv>(st: &mut State<K>, verdicts: &[Verdict]) {
 ///
 /// Mainnet genesis has **no premine**: `faucet` exists so a test chain can fund
 /// the accounts it needs, and is zero everywhere else.
-pub fn genesis<K: Kv>(st: &mut State<K>, authority: &Address, faucet: u64) {
-    st.set_authority(authority);
-    if faucet > 0 {
-        st.credit(authority, faucet);
+/// The instant the chain starts, fixed so every node builds the same genesis.
+pub const GENESIS_TIME: u64 = 1_767_225_600;
+
+/// The genesis block's header: a pure function of the chain's parameters, so
+/// every node computes the same one byte for byte. Its id is the network's
+/// identity — two nodes that disagree about it are on different chains and
+/// cannot complete a handshake.
+///
+/// Genesis is the one block not found by training. It carries no work and is
+/// never passed through `apply_block`; it is the agreed starting point that
+/// makes every later block checkable.
+pub fn genesis_header(authority: &Address) -> BlockHeader {
+    BlockHeader {
+        version: 1,
+        prev: [0u8; 32],
+        height: 0,
+        time_unix: GENESIS_TIME,
+        epoch: 0,
+        task_id: [0u8; 32],
+        miner: *authority,
+        nonce: 0,
+        nano: NanoSpec {
+            task_id: [0u8; 32],
+            // The faucet is bound into the genesis id, so two nodes that
+            // disagree about the starting balances are on different chains and
+            // find that out at the handshake rather than at block 1.
+            seed: tagged("MATTER/GENESIS", &[&authority.0, &params::GENESIS_FAUCET.to_be_bytes()]),
+            arch_id: matter_train::ARCH_FP1024_H16,
+            hparam_id: matter_train::HP_DEFAULT,
+            data_hash: [0u8; 32],
+            code_version: 1,
+        },
+        weights_hash: tagged("MATTER/GENESIS/W", &[&authority.0]),
+        tx_root: matter_core::tx_root(&[]),
+        swarm_root: matter_core::swarm_root(&[]),
+        target: [0xffu8; 32],
     }
+}
+
+/// Write the genesis block and the chain's starting state.
+///
+/// Every node computes this identically from the authority address alone: the
+/// header, the authority, and the starting balance. There is no per-node choice
+/// here, because a chain whose nodes disagree about genesis is two chains.
+pub fn genesis<K: Kv>(st: &mut State<K>, authority: &Address) -> Hash32 {
+    st.set_authority(authority);
+    if params::GENESIS_FAUCET > 0 {
+        st.credit(authority, params::GENESIS_FAUCET);
+    }
+    let h = genesis_header(authority);
+    let id = h.id();
+    st.put_header(&h);
+    st.put_body(&id, &Block { header: h, txs: vec![], swarm: vec![] }.encode());
+    st.set_tip(&id, 0);
+    id
 }

@@ -50,11 +50,16 @@ impl Canonical for Target {
 impl Target {
     pub fn decode(b: &[u8]) -> Result<Self, DecErr> {
         let mut d = Dec::new(b);
+        let t = Self::decode_from(&mut d)?;
+        d.end()?;
+        Ok(t)
+    }
+
+    pub fn decode_from(d: &mut Dec) -> Result<Self, DecErr> {
         let name = d.str()?;
         let class = TargetClass::from_u8(d.u8()?).ok_or(DecErr::Bad)?;
         let sequence_hash = d.hash32()?;
         let external_ref = d.str()?;
-        d.end()?;
         Ok(Target { name, class, sequence_hash, external_ref })
     }
 }

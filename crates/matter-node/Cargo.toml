@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+matter-p2p = { path = "../matter-p2p" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
 matter-core = { path = "../matter-core" }
 matter-train = { path = "../matter-train" }
 redb = "5.0"

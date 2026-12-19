@@ -40,9 +40,11 @@ pub enum Table {
     Book = 12,
     /// Finding id → claim key, so a challenge can find what it is about.
     FindingIndex = 13,
+    /// Full block bodies, so this node can serve blocks to peers.
+    Bodies = 14,
 }
 
-pub const TABLES: [Table; 14] = [
+pub const TABLES: [Table; 15] = [
     Table::Meta,
     Table::Accounts,
     Table::Headers,
@@ -57,6 +59,7 @@ pub const TABLES: [Table; 14] = [
     Table::Challenges,
     Table::Book,
     Table::FindingIndex,
+    Table::Bodies,
 ];
 
 impl Table {
@@ -76,6 +79,7 @@ impl Table {
             Table::Challenges => "challenges",
             Table::Book => "book",
             Table::FindingIndex => "finding_index",
+            Table::Bodies => "bodies",
         }
     }
 }

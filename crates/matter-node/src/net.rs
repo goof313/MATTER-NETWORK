@@ -1,0 +1,213 @@
+//! The real chain, behind the network layer's `ChainView`.
+//!
+//! Verifying a block means retraining its nano, which needs the task's dataset.
+//! A node keeps the datasets it has seen under `datasets/<hash>.csv` in its data
+//! directory and looks them up by the `data_hash` in the block's nano spec; a
+//! block whose dataset is not held cannot be verified, so it is kept rather than
+//! accepted, and nobody is blamed for it.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use matter_core::codec::Canonical;
+use matter_core::hash::{hex, Hash32};
+use matter_core::{Block, BlockHeader, Tx};
+use matter_p2p::chain::{ChainView, Reject};
+use matter_train::{train, Dataset};
+
+use crate::chain::{apply_block, ChainErr};
+use crate::{apply_writes, Kv, Overlay, State};
+
+/// Datasets this node holds, loaded from disk on demand and then kept.
+pub struct Datasets {
+    dir: PathBuf,
+    n_bits: u32,
+    cache: HashMap<Hash32, Arc<Dataset>>,
+}
+
+impl Datasets {
+    pub fn new(dir: PathBuf, n_bits: u32) -> Self {
+        Datasets { dir, n_bits, cache: HashMap::new() }
+    }
+
+    /// Make a dataset available without a file, for tests and for the node that
+    /// posted the task.
+    pub fn insert(&mut self, d: Dataset) {
+        self.cache.insert(d.hash(), Arc::new(d));
+    }
+
+    pub fn get(&mut self, h: &Hash32) -> Option<Arc<Dataset>> {
+        if let Some(d) = self.cache.get(h) {
+            return Some(d.clone());
+        }
+        let path = self.dir.join(format!("{}.csv", hex(h)));
+        let text = std::fs::read_to_string(path).ok()?;
+        let d = Dataset::from_csv(&text, self.n_bits).ok()?;
+        // Only trust a file whose contents hash to the name it was asked for.
+        if d.hash() != *h {
+            return None;
+        }
+        let d = Arc::new(d);
+        self.cache.insert(*h, d.clone());
+        Some(d)
+    }
+}
+
+/// A transaction may sit this far ahead of the sender's current nonce, so a
+/// short run can be sent at once without the mempool holding anything forever.
+const MEMPOOL_NONCE_LOOKAHEAD: u64 = 16;
+
+/// How far ahead of our clock a block may be timestamped is a consensus rule in
+/// `apply_block`; this is just the node's own clock.
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub struct NodeChain<K: Kv> {
+    kv: K,
+    genesis: Hash32,
+    datasets: Datasets,
+    /// Transactions heard but not yet in a block.
+    mempool: HashMap<Hash32, Tx>,
+}
+
+impl<K: Kv> NodeChain<K> {
+    pub fn new(mut kv: K, datasets: Datasets) -> Option<Self> {
+        let genesis = State::new(&mut kv).header_at(0)?.id();
+        Some(NodeChain { kv, genesis, datasets, mempool: HashMap::new() })
+    }
+
+    /// Direct access to chain state, for the commands that set a chain up
+    /// (posting a task, revealing a holdout, closing an epoch).
+    pub fn state(&mut self) -> State<'_, K> {
+        State::new(&mut self.kv)
+    }
+
+    pub fn mempool(&self) -> Vec<Tx> {
+        self.mempool.values().cloned().collect()
+    }
+
+    /// Apply a block atomically: into an overlay first, committed only if every
+    /// rule passed, so a rejected block leaves nothing behind.
+    fn apply(&mut self, b: &Block, recomputed: &Hash32) -> Result<(), ChainErr> {
+        // The overlay borrows the store, so the writes are taken out of it
+        // before the store is mutated: that is what ends the borrow, and it is
+        // also what makes the block all-or-nothing.
+        let (result, writes) = {
+            let mut ov = Overlay::new(&self.kv);
+            let mut st = State::new(&mut ov);
+            let r = apply_block(&mut st, b, recomputed, now());
+            if r.is_ok() {
+                st.put_body(&b.id(), &b.encode());
+                (r, Some(ov.into_writes()))
+            } else {
+                (r, None)
+            }
+        };
+        if let Some(w) = writes {
+            apply_writes(&mut self.kv, w);
+        }
+        result
+    }
+
+    /// Apply a block this node mined itself.
+    pub fn accept_own(&mut self, b: &Block, recomputed: &Hash32) -> Result<(), ChainErr> {
+        let r = self.apply(b, recomputed);
+        if r.is_ok() {
+            for t in &b.txs {
+                self.mempool.remove(&t.id());
+            }
+        }
+        r
+    }
+}
+
+impl<K: Kv + Send + 'static> ChainView for NodeChain<K> {
+    fn genesis(&self) -> Hash32 {
+        self.genesis
+    }
+
+    fn tip(&self) -> (Hash32, u64) {
+        // State::new needs &mut, and ChainView::tip does not have it, so the
+        // read goes straight to the store.
+        let id = self.kv.get(crate::Table::Meta, b"tip").and_then(|v| v.try_into().ok()).unwrap_or(self.genesis);
+        let h = self
+            .kv
+            .get(crate::Table::Meta, b"height")
+            .and_then(|v| v.try_into().ok())
+            .map(u64::from_be_bytes)
+            .unwrap_or(0);
+        (id, h)
+    }
+
+    fn has_block(&self, id: &Hash32) -> bool {
+        self.kv.get(crate::Table::Bodies, id).is_some() || self.kv.get(crate::Table::Headers, id).is_some()
+    }
+
+    fn header_at(&self, height: u64) -> Option<BlockHeader> {
+        let id = self.kv.get(crate::Table::HeightIndex, &height.to_be_bytes())?;
+        let raw = self.kv.get(crate::Table::Headers, &id)?;
+        BlockHeader::decode(&raw).ok()
+    }
+
+    fn block(&self, id: &Hash32) -> Option<Block> {
+        Block::decode(&self.kv.get(crate::Table::Bodies, id)?).ok()
+    }
+
+    fn has_tx(&self, id: &Hash32) -> bool {
+        self.mempool.contains_key(id)
+    }
+
+    fn tx(&self, id: &Hash32) -> Option<Tx> {
+        self.mempool.get(id).cloned()
+    }
+
+    fn accept_block(&mut self, b: Block) -> Result<(), Reject> {
+        let id = b.id();
+        if self.has_block(&id) {
+            return Err(Reject::Known);
+        }
+        let (tip, _) = self.tip();
+        if b.header.prev != tip {
+            return Err(Reject::Orphan);
+        }
+        // The verification: retrain the nano and see that its weights are the
+        // ones the header claims. One training, however many the miner needed.
+        let Some(data) = self.datasets.get(&b.header.nano.data_hash) else {
+            // Cannot check it, so will not accept it. Not the peer's fault.
+            return Err(Reject::Orphan);
+        };
+        let w = train(&data, &b.header.nano, b.header.nano.arch_id, b.header.nano.hparam_id)
+            .map_err(|e| Reject::Invalid(format!("{e:?}")))?;
+        self.apply(&b, &w.hash()).map_err(|e| Reject::Invalid(format!("{e:?}")))?;
+        for t in &b.txs {
+            self.mempool.remove(&t.id());
+        }
+        Ok(())
+    }
+
+    fn accept_tx(&mut self, t: Tx) -> Result<(), Reject> {
+        let id = t.id();
+        if self.mempool.contains_key(&id) {
+            return Err(Reject::Known);
+        }
+        if t.verify().is_err() {
+            return Err(Reject::Invalid("signature".into()));
+        }
+        // Admission check only: the signature must be good and the nonce must be
+        // the sender's next one. Everything else is checked when the transaction
+        // goes into a block, which is the only place it can be checked against
+        // the state it will actually apply to.
+        let sender = t.sender();
+        let acc = State::new(&mut self.kv).account(&sender);
+        if t.body.nonce < acc.nonce {
+            return Err(Reject::Invalid("nonce already used".into()));
+        }
+        if t.body.nonce > acc.nonce.saturating_add(MEMPOOL_NONCE_LOOKAHEAD) {
+            return Err(Reject::Invalid("nonce too far ahead".into()));
+        }
+        self.mempool.insert(id, t);
+        Ok(())
+    }
+}

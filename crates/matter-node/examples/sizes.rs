@@ -44,8 +44,10 @@ fn main() {
     // A finding's bulk is its predictions: one i32 per scored row.
     let preds_1k: Vec<i32> = vec![0; 1_000];
     let finding = Finding { nano: spec, miner: sk.address(), predictions: preds_1k, weights_hash: [8u8; 32] };
-    let submit =
-        Tx::sign(TxBody { nonce: 0, from: sk.public(), fee: 0, kind: TxKind::SubmitNano(Box::new(finding.clone())) }, &sk);
+    let submit = Tx::sign(
+        TxBody { nonce: 0, from: sk.public(), fee: 0, kind: TxKind::SubmitNano(Box::new(finding.clone())) },
+        &sk,
+    );
 
     let page = BookPage {
         task_id: [1u8; 32],
@@ -84,7 +86,11 @@ fn main() {
 
     let row = |label: &str, bytes_per_block: u64| {
         let y = bytes_per_block * per_year;
-        println!("  {label:<34} {:>7.1} GB/yr   {:>6.1} MB/day", y as f64 / 1e9, (bytes_per_block * per_day) as f64 / 1e6);
+        println!(
+            "  {label:<34} {:>7.1} GB/yr   {:>6.1} MB/day",
+            y as f64 / 1e9,
+            (bytes_per_block * per_day) as f64 / 1e6
+        );
     };
     row("headers only", hdr as u64);
     row("+ 10 transfers/block", hdr as u64 + 10 * xfer as u64);
