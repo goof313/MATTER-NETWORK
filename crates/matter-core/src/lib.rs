@@ -28,6 +28,7 @@ pub mod safety;
 pub mod score;
 pub mod tx;
 pub mod types;
+pub mod wallet;
 
 pub use block::{check_pot, next_difficulty, pot_seed, target_from_difficulty, Block, BlockHeader, Difficulty};
 pub use codec::Canonical;
@@ -36,6 +37,7 @@ pub use keys::{Address, PublicKey, SecretKey, Signature};
 pub use score::{rank_findings, spearman_scaled, Scored, SCORE_SCALE};
 pub use tx::{merkle_root, swarm_root, tx_root, Tx, TxBody, TxKind};
 pub use types::{BookPage, Finding, Holdout, Label, NanoSpec, Target, TargetClass, Task};
+pub use wallet::{Wallet, WalletErr};
 
 /// Chain parameters fixed at genesis. See SPEC.md §5.
 pub mod params {

@@ -16,7 +16,7 @@ use matter_core::hash::Hash32;
 use matter_core::{Block, BlockHeader};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 
 /// The tip, shared with the connection tasks so a handshake can advertise it.
 /// Written only by the chain task, read by every connection.
@@ -83,7 +83,7 @@ struct Conn {
 }
 
 /// What a connection task sends to the chain task.
-enum Event {
+enum Event<C: ChainView> {
     Connected {
         addr: SocketAddr,
         advertised: Option<SocketAddr>,
@@ -104,16 +104,20 @@ enum Event {
     },
     /// An address learned from a beacon or peer exchange.
     Learned(SocketAddr),
+    /// Run something against the chain. Every chain access goes through this one
+    /// task, in arrival order, which is why there is no lock around consensus.
+    WithChain(Box<dyn FnOnce(&mut C) + Send>),
 }
 
-pub struct Service {
+pub struct Service<C: ChainView> {
     cfg: Config,
     /// This process's handshake nonce: how a node recognises a dial to itself.
     nonce: u64,
-    tx: mpsc::Sender<Event>,
+    tx: mpsc::Sender<Event<C>>,
     book: Arc<Mutex<AddrBook>>,
     peer_count: Arc<AtomicU64>,
     tip_view: TipView,
+    best_peer: Arc<AtomicU64>,
 }
 
 /// The chain task's own state: peers, what has been announced, and the catch-up.
@@ -126,16 +130,17 @@ struct Inner<C: ChainView> {
     /// Ids already asked for, so two peers announcing the same block do not
     /// both get a request.
     tip_view: TipView,
+    best_peer: Arc<AtomicU64>,
     requested: HashSet<Hash32>,
     /// Blocks that arrived before their parent. Kept briefly, and retried every
     /// time a block is accepted.
     orphans: HashMap<Hash32, Block>,
 }
 
-impl Service {
+impl<C: ChainView> Service<C> {
     /// Start the service. Returns once everything is listening; the work runs
     /// in background tasks.
-    pub async fn start<C: ChainView>(cfg: Config, chain: C) -> std::io::Result<Service> {
+    pub async fn start(cfg: Config, chain: C) -> std::io::Result<Service<C>> {
         let listener = TcpListener::bind(cfg.listen).await?;
         let listen_port = listener.local_addr()?.port();
         let genesis = chain.genesis();
@@ -151,8 +156,9 @@ impl Service {
         let book = Arc::new(Mutex::new(book));
         let peer_count = Arc::new(AtomicU64::new(0));
         let tip_view: TipView = Arc::new(std::sync::Mutex::new(chain.tip()));
+        let best_peer = Arc::new(AtomicU64::new(0));
 
-        let (tx, rx) = mpsc::channel::<Event>(1024);
+        let (tx, rx) = mpsc::channel::<Event<C>>(1024);
 
         let inner = Inner {
             chain,
@@ -161,6 +167,7 @@ impl Service {
             book: book.clone(),
             peer_count: peer_count.clone(),
             tip_view: tip_view.clone(),
+            best_peer: best_peer.clone(),
             requested: HashSet::new(),
             orphans: HashMap::new(),
         };
@@ -234,7 +241,7 @@ impl Service {
             });
         }
 
-        Ok(Service { cfg, nonce, tx, book, peer_count, tip_view })
+        Ok(Service { cfg, nonce, tx, book, peer_count, tip_view, best_peer })
     }
 
     pub fn nonce(&self) -> u64 {
@@ -250,6 +257,29 @@ impl Service {
     /// sees progress — never by reopening the store.
     pub fn tip(&self) -> (Hash32, u64) {
         *self.tip_view.lock().expect("tip view")
+    }
+
+    /// The highest tip any connected peer has reported. Zero with no peers.
+    /// This is what "behind" is measured against while catching up.
+    pub fn best_peer_height(&self) -> u64 {
+        self.best_peer.load(Ordering::Relaxed)
+    }
+
+    /// Run something against the chain and get the answer back.
+    ///
+    /// This is how the rest of the program reads or extends the chain: the
+    /// service's task owns it exclusively, so there is nothing to lock and no
+    /// way for two blocks to be applied at once. Returns None if the service has
+    /// stopped.
+    pub async fn with_chain<R: Send + 'static>(&self, f: impl FnOnce(&mut C) -> R + Send + 'static) -> Option<R> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Event::WithChain(Box::new(move |c| {
+                let _ = tx.send(f(c));
+            })))
+            .await
+            .ok()?;
+        rx.await.ok()
     }
 
     /// Tell the network about a block this node just mined.
@@ -301,7 +331,7 @@ async fn read_frame(sock: &mut tokio::net::tcp::OwnedReadHalf) -> std::io::Resul
 
 /// Run one connection: handshake, then pump frames in both directions.
 #[allow(clippy::too_many_arguments)]
-async fn serve(
+async fn serve<C: ChainView>(
     sock: TcpStream,
     addr: SocketAddr,
     inbound: bool,
@@ -310,7 +340,7 @@ async fn serve(
     listen_port: u16,
     cfg: Config,
     tip_view: TipView,
-    tx: mpsc::Sender<Event>,
+    tx: mpsc::Sender<Event<C>>,
 ) -> std::io::Result<()> {
     let _ = sock.set_nodelay(true);
     let (mut rd, mut wr) = sock.into_split();
@@ -400,7 +430,7 @@ async fn serve(
 // ---------------------------------------------------------------- the chain task
 
 impl<C: ChainView> Inner<C> {
-    async fn run(mut self, mut rx: mpsc::Receiver<Event>) {
+    async fn run(mut self, mut rx: mpsc::Receiver<Event<C>>) {
         let mut keepalive = tokio::time::interval(peers::PING_AFTER);
         loop {
             tokio::select! {
@@ -439,7 +469,7 @@ impl<C: ChainView> Inner<C> {
         }
     }
 
-    async fn event(&mut self, ev: Event) {
+    async fn event(&mut self, ev: Event<C>) {
         match ev {
             Event::Connected { addr, advertised, height, out, inbound } => {
                 self.book.lock().await.mark_ok(&addr);
@@ -448,6 +478,7 @@ impl<C: ChainView> Inner<C> {
                 }
                 let (_, my_height) = self.chain.tip();
                 netlog!("connected {addr} inbound={inbound} their_height={height} my_height={my_height}");
+                self.best_peer.fetch_max(height, Ordering::Relaxed);
                 let _ = out.try_send(Msg::GetPeers);
                 // Behind this peer: start catching up.
                 if height > my_height {
@@ -471,6 +502,11 @@ impl<C: ChainView> Inner<C> {
                 }
             }
             Event::Message { addr, msg } => self.message(addr, msg).await,
+            Event::WithChain(f) => {
+                f(&mut self.chain);
+                // Whatever it did may have moved the tip.
+                self.refresh_tip();
+            }
         }
     }
 
@@ -615,6 +651,7 @@ impl<C: ChainView> Inner<C> {
             }
         }
         let last_height = v[v.len() - 1].height;
+        self.best_peer.fetch_max(last_height, Ordering::Relaxed);
         let mut ask = Vec::new();
         for h in &v {
             let id = h.id();

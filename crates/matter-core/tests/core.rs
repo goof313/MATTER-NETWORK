@@ -454,3 +454,41 @@ fn canonical_vectors_still_hold() {
     assert!(got.status.success());
     assert_eq!(String::from_utf8_lossy(&got.stdout), want, "consensus values changed");
 }
+
+#[test]
+fn difficulty_cannot_be_put_out_of_reach_by_one_block() {
+    use matter_core::block::{next_difficulty, MAX_STEP, MIN_DIFFICULTY};
+
+    // A new network: blocks found instantly, one after another. Each retarget
+    // may raise the difficulty, but never by more than the step bound — the
+    // failure this guards is a chain that mines a few blocks and then stalls
+    // because nothing can meet the target any more.
+    let mut d = MIN_DIFFICULTY;
+    let mut history: Vec<(u64, u64)> = Vec::new();
+    for _ in 0..40 {
+        history.push((0, d));
+        if history.len() > 90 {
+            history.remove(0);
+        }
+        let next = next_difficulty(&history);
+        assert!(next <= d.saturating_mul(MAX_STEP as u64), "a single block raised difficulty {d} -> {next}");
+        d = next;
+    }
+
+    // And it comes back down when blocks go slow, so a chain that has run away
+    // recovers instead of being abandoned.
+    let high = d;
+    for _ in 0..40 {
+        history.push((6 * 60, d));
+        if history.len() > 90 {
+            history.remove(0);
+        }
+        d = next_difficulty(&history);
+    }
+    assert!(d < high, "difficulty falls again when blocks are slow: {high} -> {d}");
+
+    // Steady blocks at the target spacing hold it roughly level.
+    let steady: Vec<(u64, u64)> = (0..90).map(|_| (60, 1_000)).collect();
+    let next = next_difficulty(&steady);
+    assert!((900..=1_100).contains(&next), "on-schedule blocks hold difficulty near 1000, got {next}");
+}

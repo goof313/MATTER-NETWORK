@@ -49,3 +49,19 @@ pub fn dataset(seed: [u8; 32], n_rows: usize, cutoff: u64) -> Dataset {
     }
     Dataset { n_bits: BITS, rows }
 }
+
+/// The dataset a nano trains on when no task is open.
+///
+/// A block has to train on something, and between epochs there is no task to
+/// train on. Rather than stall the chain, miners train on this one: it is
+/// generated from fixed parameters, so every node produces it identically and
+/// can verify such a block with no file to fetch. It earns no task reward —
+/// only the block's own emission — so there is no reason to prefer it to real
+/// work.
+pub const IDLE_SEED: [u8; 32] = *b"MATTER/IDLE/v1\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+pub const IDLE_ROWS: usize = 1024;
+
+pub fn idle() -> Dataset {
+    // Cutoff 0 means nothing is held back: there is nothing to score here.
+    dataset(IDLE_SEED, IDLE_ROWS, 0)
+}

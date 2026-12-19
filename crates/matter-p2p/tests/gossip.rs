@@ -154,7 +154,7 @@ fn cfg(seeds: Vec<SocketAddr>) -> Config {
 }
 
 /// Start a service on an ephemeral port and report the port it got.
-async fn start(chain: Toy, seeds: Vec<SocketAddr>) -> (Service, SocketAddr) {
+async fn start(chain: Toy, seeds: Vec<SocketAddr>) -> (Service<Toy>, SocketAddr) {
     // Bind first to learn a free port, then hand that exact port to the service.
     let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = probe.local_addr().unwrap();

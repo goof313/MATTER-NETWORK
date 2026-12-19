@@ -128,17 +128,28 @@ the book says so on every page.
 
 ```
 cargo build --release
-./target/release/matter-node init  ~/.matter
-./target/release/matter-node demo  ~/.matter
+./target/release/matter-node init   ~/.matter
+./target/release/matter-node run    ~/.matter --mine
 ./target/release/matter-node status ~/.matter
 ```
 
-`init` creates the chain and a wallet; the 32-byte seed in `wallet.seed` is the
-whole key, so back it up. `demo` runs a full epoch on one machine with real
-training — it posts a task over a back-dated split, mines blocks by training
-nanos until one's weights hash beats the target, submits a swarm, reveals the
-answers and pays out by rank. `status` prints the tip, the open task, the pool,
-the book and your balance.
+Three steps: create it, run it, check on it.
+
+`init` creates the chain and a wallet, and prints 24 recovery words. Those words
+are the wallet — write them down. `matter-node restore <dir>` rebuilds the
+wallet from them on any machine; it asks for the words at a prompt rather than
+on the command line, because a shell keeps a history.
+
+`run` joins the network and stays in sync. With `--mine` it also mines: it
+trains nanos on the open task's dataset until one's weights hash beats the
+target, and announces each block it finds. With no task open it trains on the
+idle dataset, which every node generates identically from fixed parameters, so
+the chain keeps producing verifiable blocks between epochs instead of stalling.
+
+`demo` runs a whole epoch on one machine: it posts a target and a task over a
+back-dated split, mines, submits a swarm, reveals the answers and pays out by
+rank. `status` prints the tip, the open task, the difficulty, the pool, the book
+and your balance.
 
 ## Joining a network
 

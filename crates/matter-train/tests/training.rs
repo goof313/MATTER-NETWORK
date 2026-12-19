@@ -257,3 +257,25 @@ fn a_dataset_published_as_csv_comes_back_identical() {
     assert_eq!(back.rows.len(), d.rows.len());
     assert_eq!(back.rows[0].bits, d.rows[0].bits, "and the bits survive the hex round trip");
 }
+
+#[test]
+fn the_idle_dataset_is_the_same_on_every_node() {
+    // No file, no fetch: two nodes must generate byte-identical data, or they
+    // would disagree about every block mined between tasks.
+    let a = matter_train::synth::idle();
+    let b = matter_train::synth::idle();
+    assert_eq!(a.hash(), b.hash());
+    assert_eq!(a.rows.len(), matter_train::synth::IDLE_ROWS);
+    // And a block mined on it must verify: train twice, get the same weights.
+    let spec = matter_core::types::NanoSpec {
+        task_id: [0u8; 32],
+        seed: [5u8; 32],
+        arch_id: matter_train::ARCH_FP1024_H16,
+        hparam_id: matter_train::HP_DEFAULT,
+        data_hash: a.hash(),
+        code_version: 1,
+    };
+    let w1 = matter_train::train(&a, &spec, matter_train::ARCH_FP1024_H16, matter_train::HP_DEFAULT).unwrap();
+    let w2 = matter_train::train(&b, &spec, matter_train::ARCH_FP1024_H16, matter_train::HP_DEFAULT).unwrap();
+    assert_eq!(w1.hash(), w2.hash(), "the same idle data trains to the same weights");
+}

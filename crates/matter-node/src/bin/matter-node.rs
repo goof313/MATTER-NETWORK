@@ -11,14 +11,16 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use matter_core::block::pot_seed;
 use matter_core::codec::Canonical;
-use matter_core::hash::{hex, tagged};
+use matter_core::hash::{hex, tagged, Hash32};
 use matter_core::keys::{Address, SecretKey};
 use matter_core::score::spearman_scaled;
 use matter_core::types::*;
+use matter_core::wallet::Wallet;
 use matter_core::{params, target_from_difficulty, BlockHeader, Tx, TxBody, TxKind};
 use matter_node::chain::{close_epoch, required_difficulty, Block};
 use matter_node::{genesis, Datasets, DiskKv, NodeChain, State};
@@ -44,25 +46,48 @@ fn open(dir: &Path) -> Result<DiskKv, String> {
     DiskKv::open(&db_path(dir))
 }
 
-/// The wallet is its 32-byte seed and nothing else: back that up and the account
-/// is recoverable.
-fn load_or_create_key(dir: &Path) -> Result<SecretKey, String> {
-    let p = key_path(dir);
-    if let Ok(raw) = std::fs::read(&p) {
-        let s: [u8; 32] = raw.try_into().map_err(|_| format!("{} is not a 32-byte seed", p.display()))?;
-        return Ok(SecretKey::from_seed(s));
+/// Write a file only this user can read. A wallet in a world-readable file is
+/// not a wallet.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot restrict {}: {e}", path.display()))?;
     }
-    let mut s = [0u8; 32];
-    getrandom(&mut s)?;
-    std::fs::write(&p, s).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
-    Ok(SecretKey::from_seed(s))
+    Ok(())
 }
 
-fn getrandom(buf: &mut [u8; 32]) -> Result<(), String> {
-    use std::io::Read;
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(buf))
-        .map_err(|e| format!("no system randomness available: {e}"))
+fn save_wallet(dir: &Path, w: &Wallet) -> Result<(), String> {
+    write_private(&key_path(dir), &w.entropy())
+}
+
+/// Load the wallet's key. The 32 bytes on disk are the same 32 bytes the
+/// recovery phrase spells out, so either one restores the account.
+fn load_key(dir: &Path) -> Result<SecretKey, String> {
+    let p = key_path(dir);
+    let raw = std::fs::read(&p).map_err(|_| format!("no wallet in {} — run: matter-node init", dir.display()))?;
+    let e: [u8; 32] = raw.try_into().map_err(|_| format!("{} is not a 32-byte wallet", p.display()))?;
+    Ok(Wallet::from_entropy(e).secret_key())
+}
+
+/// Print the phrase in numbered columns, which is how somebody copies 24 words
+/// onto paper without losing their place.
+fn show_phrase(w: &Wallet) {
+    let words = w.words();
+    println!("\nWrite these 24 words down, in order, and keep them somewhere safe.");
+    println!("They are the only way to recover this wallet. Anyone who has them has your coins.\n");
+    let rows = words.len() / 4;
+    for r in 0..rows {
+        let mut line = String::new();
+        for c in 0..4 {
+            let i = c * rows + r;
+            line.push_str(&format!("{:>3}. {:<12}", i + 1, words[i]));
+        }
+        println!("  {}", line.trim_end());
+    }
+    println!();
 }
 
 // ---------------------------------------------------------------- commands
@@ -78,7 +103,9 @@ fn init(dir: &Path, authority: Option<Address>) -> Result<(), String> {
     if db_path(dir).exists() {
         return Err(format!("{} already holds a chain", dir.display()));
     }
-    let sk = load_or_create_key(dir)?;
+    let wallet = Wallet::create().map_err(|e| e.to_string())?;
+    save_wallet(dir, &wallet)?;
+    let sk = wallet.secret_key();
     let joining = authority.is_some();
     let authority = authority.unwrap_or_else(|| sk.address());
     let mut kv = DiskKv::open(&db_path(dir))?;
@@ -90,7 +117,7 @@ fn init(dir: &Path, authority: Option<Address>) -> Result<(), String> {
     println!("Network    {}", hex(&gid));
     println!("Authority  {authority}");
     println!("Your address: {}", sk.address());
-    println!("Your wallet seed is {} — back it up; it is the whole key.", key_path(dir).display());
+    show_phrase(&wallet);
     if !joining {
         println!("\nThis is a new network. For others to join it, they run:");
         println!("  matter-node init <dir> --authority {authority}");
@@ -98,10 +125,29 @@ fn init(dir: &Path, authority: Option<Address>) -> Result<(), String> {
     Ok(())
 }
 
+/// Rebuild a wallet from a written-down phrase, into a directory that has no
+/// wallet yet. The chain itself is untouched: the words restore an account, and
+/// its balance comes from the blocks.
+fn restore(dir: &Path, phrase: &str) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    if key_path(dir).exists() {
+        return Err(format!(
+            "{} already holds a wallet. Move it aside first if you mean to replace it.",
+            key_path(dir).display()
+        ));
+    }
+    let w = Wallet::from_phrase(phrase).map_err(|e| e.to_string())?;
+    save_wallet(dir, &w)?;
+    println!("Wallet restored.");
+    println!("Your address: {}", w.address());
+    println!("\nIts balance is whatever the chain says it is, so run the node and let it sync.");
+    Ok(())
+}
+
 fn status(dir: &Path) -> Result<(), String> {
     let mut kv = open(dir)?;
     let size = std::fs::metadata(db_path(dir)).map(|m| m.len()).unwrap_or(0);
-    let sk = load_or_create_key(dir)?;
+    let sk = load_key(dir)?;
     let st = State::new(&mut kv);
     match st.tip() {
         Some((hash, height)) => {
@@ -114,6 +160,7 @@ fn status(dir: &Path) -> Result<(), String> {
     let epoch = st.height() / params::EPOCH_BLOCKS;
     println!("Task      {}", st.task(epoch).map(|t| hex(&t.id())).unwrap_or_else(|| "none open".into()));
     println!("Pool      {} MATTER", st.pool(epoch) / params::QUANTA_PER_MATTER);
+    println!("Difficulty {}", required_difficulty(&st, st.height() + 1));
     println!("Book      {} pages", st.book_len());
     println!("Balance   {} MATTER", st.account(&sk.address()).balance / params::QUANTA_PER_MATTER);
     println!("Database  {:.1} MB", size as f64 / 1e6);
@@ -190,7 +237,7 @@ fn send(chain: &mut NodeChain<DiskKv>, sk: &SecretKey, kind: TxKind) -> Tx {
 
 fn demo(dir: &Path) -> Result<(), String> {
     let kv = open(dir)?;
-    let sk = load_or_create_key(dir)?;
+    let sk = load_key(dir)?;
     let cutoff = 1_767_225_600u64;
 
     // A task over a back-dated split, with the scored answers committed up front.
@@ -306,12 +353,176 @@ fn demo(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- mining
+
+/// How many nanos to train before checking whether the chain moved. At roughly
+/// 38 ms each this is about a second of work, so a block found by somebody else
+/// is noticed quickly instead of after a long run on a stale parent.
+const ATTEMPTS_PER_ROUND: u64 = 24;
+
+/// Where the miner has got to in its search.
+///
+/// Training is deterministic, so the same parent and nonce always produce the
+/// same nano and the same weights. A miner that began at nonce zero every round
+/// would therefore retry work it already knows fails, and once a parent needed
+/// more attempts than one round allows it would never find another block. The
+/// nonce only restarts when the parent changes.
+#[derive(Default)]
+struct Search {
+    parent: Option<Hash32>,
+    next_nonce: u64,
+}
+
+impl Search {
+    /// The nonce to start this round at, given the parent being mined on.
+    fn round(&mut self, parent: Hash32, per_round: u64) -> u64 {
+        if self.parent != Some(parent) {
+            self.parent = Some(parent);
+            self.next_nonce = 0;
+        }
+        let start = self.next_nonce;
+        self.next_nonce = self.next_nonce.saturating_add(per_round);
+        start
+    }
+}
+
+/// Mine until the node stops, announcing each block found.
+///
+/// Training is pure CPU work and runs on a blocking thread, so it never stalls
+/// the network tasks sharing this runtime.
+async fn mine_loop(svc: Arc<Service<NodeChain<DiskKv>>>, sk: SecretKey, datasets: Arc<Mutex<Datasets>>) {
+    let miner = sk.address();
+    let mut announced_wait = false;
+    // Where to carry on from. Training is deterministic: the same parent and the
+    // same nonce always produce the same nano, so a miner that restarted its
+    // nonce each round would retry identical work for ever and never find
+    // another block. The nonce only resets when the parent changes, because that
+    // is the only thing that makes the old attempts worth repeating.
+    let mut search = Search::default();
+    loop {
+        let Some(work) = svc.with_chain(|c| c.mining_work()).await else { return };
+        let data = datasets.lock().expect("datasets").get(&work.data_hash);
+        let Some(data) = data else {
+            // Nothing here can train on this task's data, so there is nothing
+            // this node could mine that anybody would accept. Say so once.
+            if !announced_wait {
+                println!("Waiting for the current task's dataset before mining.");
+                announced_wait = true;
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            continue;
+        };
+        announced_wait = false;
+
+        let start = search.round(work.prev, ATTEMPTS_PER_ROUND);
+
+        let found = tokio::task::spawn_blocking({
+            let (prev, task_id, data_hash, target) = (work.prev, work.task_id, work.data_hash, work.target);
+            move || {
+                for nonce in start..start + ATTEMPTS_PER_ROUND {
+                    let spec = NanoSpec {
+                        task_id,
+                        seed: pot_seed(&prev, &miner, nonce, &task_id),
+                        arch_id: ARCH_FP1024_H16,
+                        hparam_id: HP_DEFAULT,
+                        data_hash,
+                        code_version: 1,
+                    };
+                    let Ok(w) = train(&data, &spec, ARCH_FP1024_H16, HP_DEFAULT) else { return None };
+                    let wh = w.hash();
+                    if matter_core::block::meets_target(&wh, &target) {
+                        return Some((spec, wh, nonce));
+                    }
+                }
+                None
+            }
+        })
+        .await;
+
+        let Ok(Some((nano, weights_hash, nonce))) = found else { continue };
+
+        let header = BlockHeader {
+            version: 1,
+            prev: work.prev,
+            height: work.height,
+            time_unix: now().max(work.earliest_time),
+            epoch: work.height / params::EPOCH_BLOCKS,
+            task_id: work.task_id,
+            miner,
+            nonce,
+            nano,
+            weights_hash,
+            tx_root: matter_core::tx_root(&[]),
+            swarm_root: matter_core::swarm_root(&[]),
+            target: work.target,
+        };
+        let block = Block { header, txs: vec![], swarm: vec![] };
+        let (id, height) = (block.id(), block.header.height);
+
+        // Through the service, so the block is applied in the same place as
+        // every block from a peer and two can never be applied at once.
+        // Somebody else may have got there first, in which case the parent moved
+        // under us and this block simply does not apply. That is not an error.
+        if let Some(Ok(())) = svc.with_chain(move |c| c.accept_own(&block, &weights_hash)).await {
+            println!("Mined block {height}");
+            svc.announce_block(id).await;
+        }
+    }
+}
+
+/// Describe catching up the way somebody watching a progress bar would want it:
+/// how far behind, and roughly how long is left at the rate it is actually
+/// going.
+fn sync_line(height: u64, best: u64, blocks_per_sec: f64, peers: usize) -> String {
+    // With nobody to compare against, this node does not know whether it is in
+    // sync, and saying so would be a confident guess.
+    if peers == 0 {
+        return format!("At block {height}, looking for peers");
+    }
+    if best <= height {
+        return format!("In sync at block {height}");
+    }
+    let behind = best - height;
+    if blocks_per_sec <= 0.0 {
+        return format!("Catching up: {behind} block(s) behind");
+    }
+    let secs = (behind as f64 / blocks_per_sec).round() as u64;
+    format!("Catching up: {behind} block(s) behind, about {} left", plain_duration(secs))
+}
+
+/// A duration in words, not seconds: "about 3 minutes left" rather than "187s".
+fn plain_duration(secs: u64) -> String {
+    match secs {
+        0..=45 => "under a minute".to_string(),
+        // Past about three quarters of an hour, "52 minutes" is less use than
+        // "about an hour".
+        46..=2700 => {
+            let m = (secs as f64 / 60.0).round() as u64;
+            if m <= 1 {
+                "about a minute".to_string()
+            } else {
+                format!("{m} minutes")
+            }
+        }
+        _ => {
+            let h = (secs as f64 / 3600.0).round() as u64;
+            if h <= 1 {
+                "about an hour".to_string()
+            } else {
+                format!("{h} hours")
+            }
+        }
+    }
+}
+
 /// Join the network and stay in sync until interrupted.
-async fn run(dir: &Path, listen: SocketAddr, seeds: Vec<SocketAddr>, lan: bool) -> Result<(), String> {
+async fn run(dir: &Path, listen: SocketAddr, seeds: Vec<SocketAddr>, lan: bool, mining: bool) -> Result<(), String> {
     let kv = open(dir)?;
     let ds_dir = dir.join("datasets");
     std::fs::create_dir_all(&ds_dir).ok();
-    let datasets = Datasets::new(ds_dir, matter_train::synth::BITS);
+    // One copy for the chain's own verification, one for the miner.
+    let datasets = Datasets::new(ds_dir.clone(), matter_train::synth::BITS);
+    let mining_datasets = Arc::new(Mutex::new(Datasets::new(ds_dir, matter_train::synth::BITS)));
     let chain = NodeChain::new(kv, datasets).ok_or("this chain has no genesis block")?;
     let (tip, height) = ChainView::tip(&chain);
     println!("Starting at height {height}, tip {}", hex(&tip));
@@ -324,7 +535,7 @@ async fn run(dir: &Path, listen: SocketAddr, seeds: Vec<SocketAddr>, lan: bool) 
         agent: format!("matter/{}", env!("CARGO_PKG_VERSION")),
         peers_file: Some(dir.join("peers.txt")),
     };
-    let svc = Service::start(cfg, chain).await.map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+    let svc = Arc::new(Service::start(cfg, chain).await.map_err(|e| format!("cannot listen on {listen}: {e}"))?);
     println!("Listening on {listen}");
     if lan {
         println!("Looking for peers on the local network; no seed server is used.");
@@ -332,9 +543,16 @@ async fn run(dir: &Path, listen: SocketAddr, seeds: Vec<SocketAddr>, lan: bool) 
     if !seeds.is_empty() {
         println!("Dialling {} given peer(s)", seeds.len());
     }
+    if mining {
+        let sk = load_key(dir)?;
+        println!("Mining to {}", sk.address());
+        tokio::spawn(mine_loop(svc.clone(), sk, mining_datasets));
+    }
 
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+    let mut tick = tokio::time::interval(Duration::from_secs(15));
     let mut last = height;
+    let mut last_at = std::time::Instant::now();
+    let mut rate = 0.0f64;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -351,12 +569,16 @@ async fn run(dir: &Path, listen: SocketAddr, seeds: Vec<SocketAddr>, lan: bool) 
                 // is one of the ways this node finds the network next time, and
                 // a crash must not cost it.
                 svc.save_peers().await;
-                if h != last {
-                    println!("height {h} (+{}) · {peers} peer(s)", h - last);
-                    last = h;
-                } else {
-                    println!("height {h} · {peers} peer(s)");
-                }
+
+                // Smooth the rate, so one slow tick does not swing the estimate.
+                let elapsed = last_at.elapsed().as_secs_f64().max(0.001);
+                let this_rate = (h.saturating_sub(last)) as f64 / elapsed;
+                rate = if rate == 0.0 { this_rate } else { rate * 0.6 + this_rate * 0.4 };
+                last = h;
+                last_at = std::time::Instant::now();
+
+                let best = svc.best_peer_height().max(h);
+                println!("{} · {peers} peer(s)", sync_line(h, best, rate, peers));
             }
         }
     }
@@ -382,6 +604,16 @@ fn main() {
             None => init(&d, None),
         },
         (Some("status"), Some(d)) => status(&d),
+        (Some("restore"), Some(d)) => {
+            // The words come from a prompt, not the command line: a shell keeps
+            // a history, and a recovery phrase does not belong in it.
+            println!("Type or paste your 24 recovery words, then press Enter:");
+            let mut line = String::new();
+            match std::io::stdin().read_line(&mut line) {
+                Ok(_) => restore(&d, &line),
+                Err(e) => Err(format!("could not read the phrase: {e}")),
+            }
+        }
         (Some("demo"), Some(d)) => demo(&d),
         (Some("run"), Some(d)) => {
             let listen = flag("--listen").unwrap_or_else(|| "0.0.0.0:30333".into());
@@ -400,20 +632,61 @@ fn main() {
                 }
             };
             let lan = !args.iter().any(|a| a == "--no-lan");
+            let mining = args.iter().any(|a| a == "--mine");
             let rt = tokio::runtime::Runtime::new().expect("runtime");
-            rt.block_on(run(&d, listen, seeds, lan))
+            rt.block_on(run(&d, listen, seeds, lan, mining))
         }
         _ => {
             eprintln!("usage:");
             eprintln!("  matter-node init   <dir> [--authority matter1...]");
+            eprintln!("  matter-node restore <dir>");
             eprintln!("  matter-node status <dir>");
             eprintln!("  matter-node demo   <dir>");
-            eprintln!("  matter-node run    <dir> [--listen 0.0.0.0:30333] [--peer host:port,...] [--no-lan]");
+            eprintln!("  matter-node run    <dir> [--listen 0.0.0.0:30333] [--peer host:port,...] [--mine] [--no-lan]");
             std::process::exit(2);
         }
     };
     if let Err(e) = r {
         eprintln!("ERROR: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_search_never_retries_work_it_already_did() {
+        // The bug this guards: with the nonce restarting each round, a miner
+        // retried the same nanos for ever and the chain stopped dead.
+        let mut s = Search::default();
+        let a = [1u8; 32];
+        assert_eq!(s.round(a, 24), 0);
+        assert_eq!(s.round(a, 24), 24, "the second round carries on where the first left off");
+        assert_eq!(s.round(a, 24), 48);
+        // A new parent makes the old attempts worth repeating, because the seed
+        // is bound to the parent.
+        assert_eq!(s.round([2u8; 32], 24), 0, "a new parent starts a new search");
+        assert_eq!(s.round([2u8; 32], 24), 24);
+    }
+
+    #[test]
+    fn progress_is_reported_in_words_a_person_can_use() {
+        assert_eq!(sync_line(10, 10, 5.0, 3), "In sync at block 10");
+        assert_eq!(sync_line(10, 4, 5.0, 3), "In sync at block 10", "ahead of every peer still counts as in sync");
+        // With no peers, claiming to be in sync would be a guess.
+        assert_eq!(sync_line(0, 0, 0.0, 0), "At block 0, looking for peers");
+        assert!(
+            sync_line(0, 500, 0.0, 1).contains("500 block(s) behind"),
+            "with no rate yet, still say how far behind"
+        );
+        let line = sync_line(0, 600, 10.0, 1);
+        assert!(line.contains("about a minute left"), "600 blocks at 10/s is about a minute: {line}");
+
+        assert_eq!(plain_duration(5), "under a minute");
+        assert_eq!(plain_duration(600), "10 minutes");
+        assert_eq!(plain_duration(3600), "about an hour");
+        assert_eq!(plain_duration(36_000), "10 hours");
     }
 }

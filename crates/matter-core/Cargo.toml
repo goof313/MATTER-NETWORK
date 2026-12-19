@@ -9,3 +9,6 @@ repository.workspace = true
 [dependencies]
 sha3 = "0.10"
 ml-dsa = "0.1.3"
+# The English BIP39 wordlist and checksum rules, for recovery phrases. Used for
+# wallet encoding only: nothing in consensus depends on it.
+bip39 = { version = "2", default-features = false, features = ["std"] }

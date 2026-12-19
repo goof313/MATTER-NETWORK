@@ -176,8 +176,25 @@ pub fn next_difficulty(recent: &[(u64, Difficulty)]) -> Difficulty {
     let avg_d = sum_d / n;
     let ideal = n * (n + 1) / 2 * TARGET_SPACING as u128;
     let next = avg_d.saturating_mul(ideal) / weighted.max(1);
-    next.clamp(MIN_DIFFICULTY as u128, u64::MAX as u128) as u64
+
+    // Bound how far one block may move the difficulty.
+    //
+    // Without this, a burst of instant blocks — which is exactly what the first
+    // minutes of a new network look like — multiplies the difficulty by the
+    // whole spacing ratio each time, and within a handful of blocks nobody can
+    // mine at all. A fresh chain that mines six blocks and then stops is not a
+    // theoretical worry: it happened. The window still lets difficulty travel
+    // far, just not in one step.
+    let prev = recent[recent.len() - 1].1.max(MIN_DIFFICULTY) as u128;
+    let ceiling = prev.saturating_mul(MAX_STEP);
+    let floor = (prev / MAX_STEP).max(MIN_DIFFICULTY as u128);
+    next.clamp(floor, ceiling).clamp(MIN_DIFFICULTY as u128, u64::MAX as u128) as u64
 }
+
+/// The most one block may multiply or divide the difficulty. Four per block
+/// still reaches a thousandfold in five blocks, so the chain finds its level
+/// quickly, but no single block can put it out of reach.
+pub const MAX_STEP: u128 = 4;
 
 // ---------------------------------------------------------------- the block
 

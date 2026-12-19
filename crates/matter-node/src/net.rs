@@ -12,12 +12,26 @@ use std::sync::Arc;
 
 use matter_core::codec::Canonical;
 use matter_core::hash::{hex, Hash32};
+use matter_core::params;
 use matter_core::{Block, BlockHeader, Tx};
 use matter_p2p::chain::{ChainView, Reject};
 use matter_train::{train, Dataset};
 
 use crate::chain::{apply_block, ChainErr};
 use crate::{apply_writes, Kv, Overlay, State};
+
+/// Everything needed to begin mining the next block.
+#[derive(Debug, Clone)]
+pub struct MiningWork {
+    pub prev: Hash32,
+    pub height: u64,
+    pub task_id: Hash32,
+    pub data_hash: Hash32,
+    pub target: Hash32,
+    /// The chain rejects a block at or before the median of the recent past, so
+    /// a block made in the same second as its parent is nudged forward.
+    pub earliest_time: u64,
+}
 
 /// Datasets this node holds, loaded from disk on demand and then kept.
 pub struct Datasets {
@@ -28,7 +42,12 @@ pub struct Datasets {
 
 impl Datasets {
     pub fn new(dir: PathBuf, n_bits: u32) -> Self {
-        Datasets { dir, n_bits, cache: HashMap::new() }
+        let mut cache = HashMap::new();
+        // Always available, on every node, with nothing to fetch: the dataset
+        // nanos train on when no task is open.
+        let idle = matter_train::synth::idle();
+        cache.insert(idle.hash(), Arc::new(idle));
+        Datasets { dir, n_bits, cache }
     }
 
     /// Make a dataset available without a file, for tests and for the node that
@@ -82,6 +101,38 @@ impl<K: Kv> NodeChain<K> {
     /// (posting a task, revealing a holdout, closing an epoch).
     pub fn state(&mut self) -> State<'_, K> {
         State::new(&mut self.kv)
+    }
+
+    /// Everything a miner needs to start the next block, read in one pass:
+    /// where it attaches, which task it serves, how hard it has to be, the
+    /// earliest timestamp the chain will accept, and the data to train on.
+    ///
+    /// With no task open the nano trains on the idle dataset, which every node
+    /// generates identically — so the chain keeps producing blocks between
+    /// epochs instead of stalling, and those blocks are still verifiable.
+    pub fn mining_work(&mut self) -> MiningWork {
+        let idle = matter_train::synth::idle().hash();
+        let st = State::new(&mut self.kv);
+        let (prev, height) = match st.tip() {
+            Some((h, n)) => (h, n + 1),
+            None => ([0u8; 32], 0),
+        };
+        let epoch = height / params::EPOCH_BLOCKS;
+        let open = st.task(epoch);
+        let in_window = height % params::EPOCH_BLOCKS < params::SUBMIT_END;
+        let (task_id, data_hash) = match open {
+            Some(t) if in_window => (t.id(), t.dataset_hash),
+            _ => ([0u8; 32], idle),
+        };
+        let difficulty = crate::chain::required_difficulty(&st, height);
+        MiningWork {
+            prev,
+            height,
+            task_id,
+            data_hash,
+            target: matter_core::target_from_difficulty(difficulty),
+            earliest_time: crate::chain::median_past_time(&st, height) + 1,
+        }
     }
 
     pub fn mempool(&self) -> Vec<Tx> {
