@@ -13,6 +13,7 @@ use std::sync::Arc;
 use matter_core::codec::Canonical;
 use matter_core::hash::{hex, Hash32};
 use matter_core::params;
+use matter_core::types::NanoSpec;
 use matter_core::{Block, BlockHeader, Tx};
 use matter_p2p::chain::{ChainView, Reject};
 use matter_train::{train, Dataset};
@@ -133,6 +134,33 @@ impl<K: Kv> NodeChain<K> {
             target: matter_core::target_from_difficulty(difficulty),
             earliest_time: crate::chain::median_past_time(&st, height) + 1,
         }
+    }
+
+    /// The nanos a confirmed block released: the one that found it, plus the
+    /// swarm the miner trained on the way. These are what go to work on the
+    /// targets once the block is part of the chain.
+    pub fn released_nanos(&mut self, from_height: u64, limit: usize) -> Vec<NanoSpec> {
+        let mut out = Vec::new();
+        let st = State::new(&mut self.kv);
+        let tip = st.height();
+        for h in from_height..=tip {
+            let Some(header) = st.header_at(h) else { continue };
+            out.push(header.nano);
+            if out.len() >= limit {
+                break;
+            }
+            // The swarm specs live in the body, which this node keeps so it can
+            // serve blocks to peers.
+            let Some(raw) = st.body(&header.id()) else { continue };
+            let Ok(b) = Block::decode(&raw) else { continue };
+            for spec in b.swarm {
+                out.push(spec);
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+        out
     }
 
     pub fn mempool(&self) -> Vec<Tx> {

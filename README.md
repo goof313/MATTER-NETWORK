@@ -179,6 +179,50 @@ find out at the first connection rather than at the first bad block.
 
 Set `MATTER_LOG=1` to see what the network layer is doing.
 
+## The swarm
+
+Mining trains a nano. Confirming its block releases that nano into the node,
+where it joins every other released nano and goes to work on the open target.
+That is the point of the chain: the work that secures it is the work.
+
+```
+matter-node swarm ~/.matter --candidates 200
+```
+
+```
+Target      no open task (idle work)
+Nanos       17 released by 17 block(s)
+Candidates  50
+
+  rank  candidate      score     spread   voters
+     1         16      12640       4105       17
+     2         33      10979       4348       17
+     3         39      10090       4030       17
+```
+
+A single nano is a small model with a view. Thousands of them, trained from
+different seeds on the same data, are an ensemble — and the ensemble is
+aggregated by **median**, not mean, so a minority of nonsense cannot move it.
+Four extreme votes out of nine shift the median not at all, while one liar
+drags a mean by ten thousandfold.
+
+`score` is the swarm's median view in Q16; `spread` is how far apart its members
+are. A tight spread on a high score is the swarm agreeing that something is
+worth a look.
+
+A running node does this continuously, so its view firms up as blocks confirm:
+
+```
+Swarm: 18 nano(s) judged 200 candidates — best is #110 at 25468 (spread 4709)
+Swarm: 23 nano(s) judged 200 candidates — best is #110 at 26446 (spread 4709)
+```
+
+Every step is integer and deterministic, so two nodes holding the same released
+nanos and the same candidates produce the same ranking down to the order of
+ties. Nanos whose weights are not held are retrained from their 104-byte specs,
+so the cache is a speed-up and never part of the answer — a node with a cache
+too small to hold anything reaches identical verdicts, just slower.
+
 ### What a node does with a block it receives
 
 It retrains the nano. A block claims that training one particular nano produced

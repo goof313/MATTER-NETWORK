@@ -14,9 +14,11 @@ pub mod kv;
 pub mod net;
 pub mod state;
 pub mod store;
+pub mod swarm;
 
 pub use chain::{apply_block, close_epoch, genesis, settle_with, Block, ChainErr, TxErr, Verdict};
 pub use kv::{apply_writes, Kv, MemKv, Overlay, Table};
 pub use net::{Datasets, MiningWork, NodeChain};
 pub use state::{Account, State};
 pub use store::DiskKv;
+pub use swarm::{Assessment, Candidate, Swarm};

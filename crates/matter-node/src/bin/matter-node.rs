@@ -4,6 +4,7 @@
 //!   matter-node status <dir>   tip, balances, the book
 //!   matter-node demo <dir>     run a whole epoch locally with real training
 //!   matter-node run <dir>      join the network and stay in sync
+//!   matter-node swarm <dir>    put the released nanos to work on a target
 //!
 //! `run` joins the network with no seed server: it dials any peer given with
 //! --peer, the peers it met last run, and anything that answers a beacon on the
@@ -23,7 +24,7 @@ use matter_core::types::*;
 use matter_core::wallet::Wallet;
 use matter_core::{params, target_from_difficulty, BlockHeader, Tx, TxBody, TxKind};
 use matter_node::chain::{close_epoch, required_difficulty, Block};
-use matter_node::{genesis, Datasets, DiskKv, NodeChain, State};
+use matter_node::{genesis, swarm, Assessment, Datasets, DiskKv, NodeChain, State, Swarm};
 use matter_p2p::{ChainView, Config, Service};
 use matter_train::{predict_all, synth, train, Dataset, ARCH_FP1024_H16, HP_DEFAULT};
 
@@ -360,6 +361,63 @@ fn demo(dir: &Path) -> Result<(), String> {
 /// is noticed quickly instead of after a long run on a stale parent.
 const ATTEMPTS_PER_ROUND: u64 = 24;
 
+/// Put every nano the chain has released to work on a target's candidates.
+///
+/// This is what the chain is for. Mining trained these nanos; confirming their
+/// blocks released them; here they are, judging compounds together.
+fn swarm_cmd(dir: &Path, count: usize) -> Result<(), String> {
+    let kv = open(dir)?;
+    let ds_dir = dir.join("datasets");
+    let datasets = Datasets::new(ds_dir.clone(), matter_train::synth::BITS);
+    let mut chain = NodeChain::new(kv, datasets).ok_or("this chain has no genesis block")?;
+
+    let height = chain.state().height();
+    let epoch = height / params::EPOCH_BLOCKS;
+    let task = chain.state().task(epoch);
+    let nanos = chain.released_nanos(1, 10_000);
+    if nanos.is_empty() {
+        return Err("no blocks yet, so no nanos have been released — mine some first".into());
+    }
+
+    // The nanos were trained on the open task's data where there is one, and on
+    // the idle dataset otherwise; either way they must be judged on the same
+    // data they learned from.
+    let data_hash = nanos[0].data_hash;
+    let mut ds = Datasets::new(ds_dir, matter_train::synth::BITS);
+    let data = ds.get(&data_hash).ok_or_else(|| {
+        format!("this node does not hold the dataset {} that those nanos were trained on", hex(&data_hash))
+    })?;
+
+    let (target_id, target_name) = match &task {
+        Some(t) => {
+            let name = chain.state().target(&t.target_id).map(|x| x.name).unwrap_or_else(|| "unnamed".into());
+            (t.target_id, name)
+        }
+        // No task open: judge against the chain's own idle work, so the command
+        // still shows what a swarm does.
+        None => ([0u8; 32], "no open task (idle work)".to_string()),
+    };
+    let candidates = swarm::placeholder_candidates(&target_id, count, matter_train::synth::BITS);
+
+    println!("Target      {target_name}");
+    println!("Nanos       {} released by {} block(s)", nanos.len(), height);
+    println!("Candidates  {}\n", candidates.len());
+
+    let mut swarm = Swarm::new(10_000);
+    let started = Instant::now();
+    let ranked = swarm.judge(&nanos, &data, &candidates);
+    let (trained, hits) = swarm.stats();
+
+    println!("  rank  candidate      score     spread   voters");
+    for (i, a) in ranked.iter().take(10).enumerate() {
+        println!("  {:>4}  {:>9}  {:>9}  {:>9}  {:>7}", i + 1, a.candidate, a.score, a.spread, a.voters);
+    }
+    println!("\n{} nano(s) trained, {hits} from cache, in {:.1?}", trained, started.elapsed());
+    println!("Score is the swarm's median view in Q16; spread is how far apart its members are.");
+    println!("A tight spread on a high score is the swarm agreeing something is worth a look.");
+    Ok(())
+}
+
 /// Where the miner has got to in its search.
 ///
 /// Training is deterministic, so the same parent and nonce always produce the
@@ -470,6 +528,65 @@ async fn mine_loop(svc: Arc<Service<NodeChain<DiskKv>>>, sk: SecretKey, datasets
     }
 }
 
+/// Keep the released nanos working on the open target, for as long as the node
+/// runs.
+///
+/// This is the node's standing job. Mining finds blocks; confirming them
+/// releases nanos; this is where those nanos earn their keep. It runs on a
+/// blocking thread and at a gentle cadence, because serving peers and verifying
+/// blocks come first: a node that stops answering the network to do science is
+/// not helping the network.
+async fn swarm_loop(
+    svc: Arc<Service<NodeChain<DiskKv>>>,
+    ds_dir: PathBuf,
+    candidates: usize,
+    best: Arc<Mutex<Option<Assessment>>>,
+) {
+    let mut tick = tokio::time::interval(SWARM_EVERY);
+    loop {
+        tick.tick().await;
+        let Some((nanos, target_id)) = svc
+            .with_chain(move |c| {
+                let height = c.state().height();
+                let epoch = height / params::EPOCH_BLOCKS;
+                let target_id = c.state().task(epoch).map(|t| t.target_id).unwrap_or([0u8; 32]);
+                (c.released_nanos(1, MAX_SWARM_NANOS), target_id)
+            })
+            .await
+        else {
+            return;
+        };
+        if nanos.is_empty() {
+            continue;
+        }
+        let ds_dir = ds_dir.clone();
+        let best = best.clone();
+        let done = tokio::task::spawn_blocking(move || {
+            let mut ds = Datasets::new(ds_dir, matter_train::synth::BITS);
+            let data = ds.get(&nanos[0].data_hash)?;
+            let cands = swarm::placeholder_candidates(&target_id, candidates, matter_train::synth::BITS);
+            let ranked = Swarm::new(MAX_SWARM_NANOS).judge(&nanos, &data, &cands);
+            let top = ranked.first().copied();
+            if let (Some(top), Ok(mut slot)) = (top, best.lock()) {
+                *slot = Some(top);
+            }
+            top.map(|t| (t, nanos.len()))
+        })
+        .await;
+        if let Ok(Some((top, n))) = done {
+            println!(
+                "Swarm: {n} nano(s) judged {candidates} candidates — best is #{} at {} (spread {})",
+                top.candidate, top.score, top.spread
+            );
+        }
+    }
+}
+
+/// How often the swarm takes a pass, and the most nanos it puts to work. Both
+/// are limits on this node's effort, not on the chain.
+const SWARM_EVERY: Duration = Duration::from_secs(120);
+const MAX_SWARM_NANOS: usize = 2_000;
+
 /// Describe catching up the way somebody watching a progress bar would want it:
 /// how far behind, and roughly how long is left at the rate it is actually
 /// going.
@@ -516,7 +633,15 @@ fn plain_duration(secs: u64) -> String {
 }
 
 /// Join the network and stay in sync until interrupted.
-async fn run(dir: &Path, listen: SocketAddr, seeds: Vec<SocketAddr>, lan: bool, mining: bool) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    dir: &Path,
+    listen: SocketAddr,
+    seeds: Vec<SocketAddr>,
+    lan: bool,
+    mining: bool,
+    swarming: bool,
+) -> Result<(), String> {
     let kv = open(dir)?;
     let ds_dir = dir.join("datasets");
     std::fs::create_dir_all(&ds_dir).ok();
@@ -547,6 +672,11 @@ async fn run(dir: &Path, listen: SocketAddr, seeds: Vec<SocketAddr>, lan: bool, 
         let sk = load_key(dir)?;
         println!("Mining to {}", sk.address());
         tokio::spawn(mine_loop(svc.clone(), sk, mining_datasets));
+    }
+    let best: Arc<Mutex<Option<Assessment>>> = Arc::new(Mutex::new(None));
+    if swarming {
+        println!("Released nanos will work the open target as blocks confirm.");
+        tokio::spawn(swarm_loop(svc.clone(), dir.join("datasets"), 200, best.clone()));
     }
 
     let mut tick = tokio::time::interval(Duration::from_secs(15));
@@ -615,6 +745,10 @@ fn main() {
             }
         }
         (Some("demo"), Some(d)) => demo(&d),
+        (Some("swarm"), Some(d)) => {
+            let n = flag("--candidates").and_then(|x| x.parse().ok()).unwrap_or(200);
+            swarm_cmd(&d, n)
+        }
         (Some("run"), Some(d)) => {
             let listen = flag("--listen").unwrap_or_else(|| "0.0.0.0:30333".into());
             let listen = match listen.parse::<SocketAddr>() {
@@ -633,8 +767,9 @@ fn main() {
             };
             let lan = !args.iter().any(|a| a == "--no-lan");
             let mining = args.iter().any(|a| a == "--mine");
+            let swarming = !args.iter().any(|a| a == "--no-swarm");
             let rt = tokio::runtime::Runtime::new().expect("runtime");
-            rt.block_on(run(&d, listen, seeds, lan, mining))
+            rt.block_on(run(&d, listen, seeds, lan, mining, swarming))
         }
         _ => {
             eprintln!("usage:");
@@ -642,6 +777,7 @@ fn main() {
             eprintln!("  matter-node restore <dir>");
             eprintln!("  matter-node status <dir>");
             eprintln!("  matter-node demo   <dir>");
+            eprintln!("  matter-node swarm  <dir> [--candidates 200]");
             eprintln!("  matter-node run    <dir> [--listen 0.0.0.0:30333] [--peer host:port,...] [--mine] [--no-lan]");
             std::process::exit(2);
         }
