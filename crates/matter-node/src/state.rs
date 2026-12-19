@@ -233,6 +233,18 @@ impl<K: Kv> State<'_, K> {
         self.kv.put(Table::Book, &p.finding_id, &p.encode());
     }
 
+    /// The most recently accepted pages, newest first. The book is small
+    /// compared with the chain — one page per accepted finding — so this reads
+    /// it whole and takes the top; when it stops being small this wants an
+    /// index by block height.
+    pub fn recent_pages(&self, limit: usize) -> Vec<BookPage> {
+        let mut all: Vec<BookPage> =
+            self.kv.scan(Table::Book, b"").into_iter().filter_map(|(_, v)| BookPage::decode(&v).ok()).collect();
+        all.sort_by_key(|p| std::cmp::Reverse((p.accepted_block, p.score, p.finding_id)));
+        all.truncate(limit);
+        all
+    }
+
     pub fn page(&self, finding_id: &Hash32) -> Option<BookPage> {
         self.kv.get(Table::Book, finding_id).and_then(|v| BookPage::decode(&v).ok())
     }

@@ -12,6 +12,7 @@
 pub mod chain;
 pub mod kv;
 pub mod net;
+pub mod rpc;
 pub mod state;
 pub mod store;
 pub mod swarm;

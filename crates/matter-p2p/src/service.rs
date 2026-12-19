@@ -287,6 +287,11 @@ impl<C: ChainView> Service<C> {
         let _ = self.tx.send(Event::Message { addr: local_self(), msg: Msg::Inv(vec![Inv::Block(id)]) }).await;
     }
 
+    /// Tell the network about a transaction this node accepted from a wallet.
+    pub async fn announce_tx(&self, id: Hash32) {
+        let _ = self.tx.send(Event::Message { addr: local_self(), msg: Msg::Inv(vec![Inv::Tx(id)]) }).await;
+    }
+
     pub async fn add_peer(&self, a: SocketAddr) {
         let _ = self.tx.send(Event::Learned(a)).await;
     }

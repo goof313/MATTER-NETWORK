@@ -5,6 +5,7 @@
 //!   matter-node demo <dir>     run a whole epoch locally with real training
 //!   matter-node run <dir>      join the network and stay in sync
 //!   matter-node swarm <dir>    put the released nanos to work on a target
+//!   matter-node send <dir> ...  sign a transfer for the network to relay
 //!
 //! `run` joins the network with no seed server: it dials any peer given with
 //! --peer, the peers it met last run, and anything that answers a beacon on the
@@ -361,6 +362,49 @@ fn demo(dir: &Path) -> Result<(), String> {
 /// is noticed quickly instead of after a long run on a stale parent.
 const ATTEMPTS_PER_ROUND: u64 = 24;
 
+/// Sign a transfer. The wallet signs; the node relays.
+///
+/// Deliberately does not speak HTTP: signing belongs to whoever holds the key,
+/// and relaying belongs to whoever holds a node. Keeping them apart means a
+/// wallet never needs a node's database, and a node never needs a wallet's key.
+fn send_cmd(dir: &Path, to: &str, amount_matter: &str, nonce: Option<u64>, fee: u64) -> Result<(), String> {
+    let sk = load_key(dir)?;
+    let to = Address::parse(to).map_err(|_| "the recipient is not a matter1 address".to_string())?;
+    let whole: u64 = amount_matter
+        .parse()
+        .map_err(|_| format!("the amount should be a whole number of MATTER, got {amount_matter}"))?;
+    let amount = whole
+        .checked_mul(params::QUANTA_PER_MATTER)
+        .ok_or("that amount is larger than every coin that will ever exist")?;
+
+    // The nonce has to match the account's next one, or the chain rejects the
+    // transfer as a replay. Read it locally when the database is free; ask the
+    // running node's /v1/account for it otherwise.
+    let nonce = match nonce {
+        Some(n) => n,
+        None => {
+            let mut kv = open(dir).map_err(|_| {
+                "pass --nonce: the chain database is in use by the running node, so read it from /v1/account"
+                    .to_string()
+            })?;
+            State::new(&mut kv).account(&sk.address()).nonce
+        }
+    };
+
+    let tx = Tx::sign(TxBody { nonce, from: sk.public(), fee, kind: TxKind::Transfer { to, amount } }, &sk);
+    let raw = hex(&tx.encode());
+    println!("From    {}", sk.address());
+    println!("To      {to}");
+    println!("Amount  {whole} MATTER   (nonce {nonce}, fee {fee})");
+    println!("Id      {}", hex(&tx.id()));
+    // On its own line and unescaped, so it can be piped somewhere.
+    println!("Hex     {raw}\n");
+    println!("Hand it to any node to relay:");
+    println!("  curl -s http://127.0.0.1:30334/v1/tx -H 'content-type: application/json' \\");
+    println!("    -d '{{\"hex\":\"{raw}\"}}'");
+    Ok(())
+}
+
 /// Put every nano the chain has released to work on a target's candidates.
 ///
 /// This is what the chain is for. Mining trained these nanos; confirming their
@@ -641,6 +685,7 @@ async fn run(
     lan: bool,
     mining: bool,
     swarming: bool,
+    rpc: Option<SocketAddr>,
 ) -> Result<(), String> {
     let kv = open(dir)?;
     let ds_dir = dir.join("datasets");
@@ -674,6 +719,18 @@ async fn run(
         tokio::spawn(mine_loop(svc.clone(), sk, mining_datasets));
     }
     let best: Arc<Mutex<Option<Assessment>>> = Arc::new(Mutex::new(None));
+    if let Some(addr) = rpc {
+        let (svc2, best2) = (svc.clone(), best.clone());
+        tokio::spawn(async move {
+            if let Err(e) = matter_node::rpc::serve(addr, svc2, best2).await {
+                eprintln!("RPC stopped: {e}");
+            }
+        });
+        println!("RPC on http://{addr}  (try /v1/status)");
+        if !addr.ip().is_loopback() {
+            println!("  Note: this port accepts transactions and blocks. Put a reverse proxy in front of it.");
+        }
+    }
     if swarming {
         println!("Released nanos will work the open target as blocks confirm.");
         tokio::spawn(swarm_loop(svc.clone(), dir.join("datasets"), 200, best.clone()));
@@ -745,6 +802,17 @@ fn main() {
             }
         }
         (Some("demo"), Some(d)) => demo(&d),
+        (Some("send"), Some(d)) => {
+            let to = args.get(2).cloned().unwrap_or_default();
+            let amount = args.get(3).cloned().unwrap_or_default();
+            if to.is_empty() || amount.is_empty() {
+                Err("usage: matter-node send <dir> <matter1address> <amount> [--nonce N] [--fee quanta]".into())
+            } else {
+                let nonce = flag("--nonce").and_then(|x| x.parse().ok());
+                let fee = flag("--fee").and_then(|x| x.parse().ok()).unwrap_or(0);
+                send_cmd(&d, &to, &amount, nonce, fee)
+            }
+        }
         (Some("swarm"), Some(d)) => {
             let n = flag("--candidates").and_then(|x| x.parse().ok()).unwrap_or(200);
             swarm_cmd(&d, n)
@@ -768,8 +836,21 @@ fn main() {
             let lan = !args.iter().any(|a| a == "--no-lan");
             let mining = args.iter().any(|a| a == "--mine");
             let swarming = !args.iter().any(|a| a == "--no-swarm");
+            // Localhost by default: the RPC accepts writes, and a node open to
+            // the whole internet without a proxy in front of it is a problem.
+            let rpc = match flag("--rpc").as_deref() {
+                Some("off") => None,
+                Some(a) => match a.parse::<SocketAddr>() {
+                    Ok(a) => Some(a),
+                    Err(_) => {
+                        eprintln!("ERROR: --rpc wants host:port or off, got {a}");
+                        std::process::exit(2);
+                    }
+                },
+                None => Some("127.0.0.1:30334".parse().unwrap()),
+            };
             let rt = tokio::runtime::Runtime::new().expect("runtime");
-            rt.block_on(run(&d, listen, seeds, lan, mining, swarming))
+            rt.block_on(run(&d, listen, seeds, lan, mining, swarming, rpc))
         }
         _ => {
             eprintln!("usage:");
@@ -778,6 +859,8 @@ fn main() {
             eprintln!("  matter-node status <dir>");
             eprintln!("  matter-node demo   <dir>");
             eprintln!("  matter-node swarm  <dir> [--candidates 200]");
+            eprintln!("  matter-node send   <dir> <matter1address> <amount> [--nonce N] [--fee quanta]");
+            eprintln!("                           [--mine] [--no-swarm] [--no-lan]");
             eprintln!("  matter-node run    <dir> [--listen 0.0.0.0:30333] [--peer host:port,...] [--mine] [--no-lan]");
             std::process::exit(2);
         }
