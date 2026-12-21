@@ -492,3 +492,16 @@ fn difficulty_cannot_be_put_out_of_reach_by_one_block() {
     let next = next_difficulty(&steady);
     assert!((900..=1_100).contains(&next), "on-schedule blocks hold difficulty near 1000, got {next}");
 }
+
+#[test]
+fn a_new_wallet_can_be_made_on_this_machine() {
+    // Guards a portability bug that shipped: the entropy came from reading
+    // /dev/urandom by hand, which does not exist on Windows, so the wallet
+    // could not be created there at all. This runs on every platform CI builds.
+    use matter_core::wallet::Wallet;
+    let a = Wallet::create().expect("this machine must have a source of randomness");
+    let b = Wallet::create().expect("twice");
+    assert_ne!(a.entropy(), b.entropy(), "two wallets must not come out the same");
+    assert_eq!(a.words().len(), 24);
+    assert_ne!(a.address(), b.address());
+}

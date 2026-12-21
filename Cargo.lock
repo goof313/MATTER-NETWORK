@@ -426,6 +426,7 @@ name = "matter-core"
 version = "0.1.0"
 dependencies = [
  "bip39",
+ "getrandom",
  "ml-dsa",
  "sha3",
 ]
@@ -448,6 +449,7 @@ dependencies = [
 name = "matter-p2p"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "matter-core",
  "tokio",
 ]

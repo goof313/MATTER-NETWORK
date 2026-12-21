@@ -59,12 +59,14 @@ impl std::fmt::Debug for Wallet {
 
 impl Wallet {
     /// A new wallet from system randomness.
+    ///
+    /// Through `getrandom`, which asks each platform for its own: `getrandom`
+    /// on Linux, `getentropy` on macOS, `BCryptGenRandom` on Windows. Reading
+    /// /dev/urandom by hand works on two of those three and fails on the one
+    /// most people use.
     pub fn create() -> Result<Wallet, WalletErr> {
-        use std::io::Read;
         let mut entropy = [0u8; ENTROPY_BYTES];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut entropy))
-            .map_err(|_| WalletErr::NoRandomness)?;
+        getrandom::fill(&mut entropy).map_err(|_| WalletErr::NoRandomness)?;
         Ok(Wallet::from_entropy(entropy))
     }
 

@@ -310,9 +310,8 @@ fn local_self() -> SocketAddr {
 }
 
 fn fresh_nonce() -> u64 {
-    use std::io::Read;
     let mut b = [0u8; 8];
-    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_ok() {
+    if getrandom::fill(&mut b).is_ok() {
         return u64::from_be_bytes(b);
     }
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos() as u64).unwrap_or(1)

@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 matter-core = { path = "../matter-core" }
 tokio = { version = "1", features = ["net", "rt", "rt-multi-thread", "sync", "time", "io-util", "macros"] }
+getrandom = "0.4"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
