@@ -6,7 +6,7 @@
 | Coin | **MATTER** |
 | Consensus | **Proof of Training** — the work is the science |
 | Node | **matter-node** — chain, library, and the swarm runtime. Runs on CPU. |
-| Miner | **LIFEminer** — trains nanos on GPUs. Training is mining. |
+| Miner | **SWARMTR** — trains nanos on GPUs. Training is mining. |
 | Signatures | ML-DSA-65 (NIST FIPS 204), quantum-resistant from genesis |
 | Settlement | Matter's own chain. Not Midnight, not Solana, not an L2. |
 
@@ -291,7 +291,7 @@ binary and from peers already known. No node depends on a server anyone owns.
 port by UPnP where allowed, creates a wallet on first run (24 seed words shown
 once), prints plain-language sync progress.
 
-**Mining:** LIFEminer — download → extract → run and paste your address.
+**Mining:** SWARMTR — download → extract → run and paste your address.
 HiveOS gets a single custom-miner `.tar.gz`.
 
 Carried over from earlier work in this project: the three-step installer, the
@@ -306,7 +306,7 @@ instruction probe (`--probe`) and the local stats API.
 | **2** | `matter-train`: the deterministic fixed-point nano trainer — CPU reference **done** | |
 | **2b** | GPU kernel matching the reference bit for bit — **done**, verified on Ampere and Turing | |
 | **2c** | The back-dated test on real assay data | next |
-| **3** | `matter-node`: chain, storage, P2P, epochs, the book, the swarm runtime, light RPC |
-| **4** | Matter mining in **LIFEminer**, 3-step install, HiveOS |
-| **5** | Website dashboard and book reader on live node data; wallet app |
+| **3** | `matter-node`: chain, storage, P2P, epochs, the book, the swarm runtime, light RPC — **done** |
+| **4** | GPU mining in **SWARMTR**, 3-step install, HiveOS — **done** |
+| **5** | Website dashboard and book reader on live node data; wallet app — **done** |
 | **6** | Public testnet, outside review of the crypto and the scoring rules, mainnet |

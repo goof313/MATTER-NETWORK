@@ -116,10 +116,10 @@ chemistry toolkit to verify a finding** and consensus never depends on one.
 | 2 | `matter-train`: the deterministic fixed-point nano trainer | **done (CPU reference)** |
 | 2b | GPU kernel matching the reference bit for bit — **done**, verified on Ampere and Turing | |
 | 2c | Real assay data | next |
-| 3 | `matter-node`: chain, storage, P2P, epochs, the book, the swarm runtime, light RPC | |
-| 4 | Matter mining in LIFEminer, 3-step install, HiveOS | |
-| 5 | Website dashboard and book reader on live node data; wallet app | |
-| 6 | Public testnet, outside review of the crypto and the scoring rules, mainnet |
+| 3 | `matter-node`: chain, storage, P2P, epochs, the book, the swarm runtime, light RPC | **done** |
+| 4 | GPU mining in [SWARMTR](https://github.com/goof313/SWARMTR), 3-step install, HiveOS | **done** |
+| 5 | Website dashboard and book reader on live node data; [wallet app](https://github.com/goof313/MATTER-WALLET) | **done** |
+| 6 | Public testnet, outside review of the crypto and the scoring rules, mainnet | |
 
 Findings on Matter are computational predictions. They are not treatments, and
 the book says so on every page.
