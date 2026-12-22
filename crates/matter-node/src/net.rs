@@ -159,16 +159,37 @@ pub struct NodeChain<K: Kv> {
     datasets: Datasets,
     /// Transactions heard but not yet in a block.
     mempool: HashMap<Hash32, Tx>,
+    /// What this node believes the time is, when it should not ask the system.
+    ///
+    /// A block is refused for claiming a time too far ahead of the node's own
+    /// clock, so testing that rule at all means being able to say what the
+    /// clock reads. Left as `None` in a real node, which asks the system.
+    clock: Option<u64>,
 }
 
 impl<K: Kv> NodeChain<K> {
     pub fn new(mut kv: K, datasets: Datasets) -> Option<Self> {
         let genesis = State::new(&mut kv).header_at(0)?.id();
-        Some(NodeChain { kv, genesis, datasets, mempool: HashMap::new() })
+        Some(NodeChain { kv, genesis, datasets, mempool: HashMap::new(), clock: None })
     }
 
     /// The datasets this node holds. The network task serves them to peers and
     /// fills in the ones a task needs.
+    /// Fix what this node thinks the time is, instead of asking the system.
+    pub fn set_clock(&mut self, t: Option<u64>) {
+        self.clock = t;
+    }
+
+    fn now(&self) -> u64 {
+        self.clock.unwrap_or_else(now)
+    }
+
+    /// Take the store back out. For tests that want to drive the real node and
+    /// then go on inspecting the state directly.
+    pub fn into_kv(self) -> K {
+        self.kv
+    }
+
     pub fn datasets_mut(&mut self) -> &mut Datasets {
         &mut self.datasets
     }
@@ -316,6 +337,7 @@ impl<K: Kv> NodeChain<K> {
         // because `apply_block` cannot train; a verdict that cannot be reached
         // fails the whole block rather than being skipped, since a node that
         // settled a different set from its peers would silently fork.
+        let clock = self.now();
         let due = State::new(&mut self.kv).challenges_due(b.header.height);
         let mut verdicts = Vec::with_capacity(due.len());
         for id in &due {
@@ -330,7 +352,7 @@ impl<K: Kv> NodeChain<K> {
         let (result, writes) = {
             let mut ov = Overlay::new(&self.kv);
             let mut st = State::new(&mut ov);
-            let r = apply_block(&mut st, b, recomputed, now());
+            let r = apply_block(&mut st, b, recomputed, clock);
             if r.is_ok() {
                 settle_with(&mut st, &verdicts);
                 st.put_body(&b.id(), &b.encode());

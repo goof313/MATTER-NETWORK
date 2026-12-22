@@ -8,8 +8,8 @@ use matter_core::keys::{Address, SecretKey};
 use matter_core::params;
 use matter_core::types::*;
 use matter_core::{target_from_difficulty, BlockHeader, Tx, TxBody, TxKind};
-use matter_node::chain::{apply_block, required_difficulty, settle_with, Block, ChainErr, TxErr, Verdict};
-use matter_node::{apply_writes, genesis, Kv, MemKv, Overlay, State};
+use matter_node::chain::{required_difficulty, settle_with, Block, ChainErr, TxErr, Verdict};
+use matter_node::{genesis, Datasets, Kv, MemKv, NodeChain, State};
 
 const NOW: u64 = 1_767_225_600;
 
@@ -105,17 +105,29 @@ fn tip_of(kv: &mut MemKv) -> (Hash32, u64, Option<Hash32>) {
     (prev, height, task)
 }
 
-/// Apply a block atomically, as a node does: into an overlay, committed only if
-/// the whole block is valid.
+/// Apply a block the way a running node does — through `NodeChain`, not by
+/// calling `apply_block` directly.
+///
+/// This used to reimplement the node's apply path: build an overlay, call
+/// `apply_block`, commit. Every test in this file went through it, so anything
+/// the node did that `apply_block` did not was invisible here. That is how
+/// challenge settlement sat unreachable behind a green suite — its unit test
+/// called `settle_with` by hand, and nothing noticed that no node ever would.
+/// Three unreachable paths were found in one day for this one reason.
+///
+/// So the harness now drives the real thing. A test that passes here is a
+/// statement about the node, not about a copy of it that only tests use.
 fn push(kv: &mut MemKv, b: &Block, recomputed: &Hash32) -> Result<(), ChainErr> {
-    let base = kv.clone();
-    let mut ov = Overlay::new(&base);
-    let mut st = State::new(&mut ov);
+    let dir = std::env::temp_dir().join(format!("mchain-{}", std::process::id()));
+    let mut chain = NodeChain::new(kv.clone(), Datasets::new(dir, matter_train::synth::BITS))
+        .expect("the chain has a genesis block");
     // The node's clock: a little past when this block claims to have been made.
-    let now = NOW + b.header.height * 60 + 600;
-    let r = apply_block(&mut st, b, recomputed, now);
+    // Fixed rather than the system's, so these tests say the same thing in any
+    // year — a block "far in the future" has to be far ahead of something known.
+    chain.set_clock(Some(NOW + b.header.height * 60 + 600));
+    let r = chain.accept_own(b, recomputed);
     if r.is_ok() {
-        apply_writes(kv, ov.into_writes());
+        *kv = chain.into_kv();
     }
     r
 }
