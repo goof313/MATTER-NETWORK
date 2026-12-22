@@ -298,13 +298,22 @@ pub fn hparams(id: u16) -> Option<HParams> {
         // about sixty parameters per independent example. Pooling targets is
         // not tuning, it is what makes the task learnable at all.
         //
-        // Two things must follow before this can be the default. The CUDA
-        // kernel implements the fixed-length loop only, so it cannot reproduce
-        // a two-pass validated schedule and would disagree with this reference
-        // on every block. And the validation split is drawn at random, which
-        // works here only because a slice of a pooled panel contains chemistry
-        // from other targets; on a narrow task it would leak through analogues
-        // again.
+        // The stopping rule counts ordered pairs rather than computing the
+        // exact rank correlation, because the exact one cannot be computed
+        // where the work happens: it needs a sort and 128-bit arithmetic with an
+        // integer square root, per nano per evaluation, for thousands of nanos
+        // whose weights never leave shared memory. Counting pairs needs a
+        // comparison. Measured on the pooled panel that costs about 0.02 of
+        // correlation — 0.298 against 0.317 — and the pair count barely matters
+        // between 512 and 8,192, so the gap is the metric and not the sample.
+        //
+        // Two things must still follow before this can be the default. The CUDA
+        // kernel implements the fixed-length loop only, so it cannot yet
+        // reproduce a two-pass validated schedule and would disagree with this
+        // reference on every block. And the validation split is drawn at random,
+        // which works here only because a slice of a pooled panel contains
+        // chemistry from other targets; on a narrow task it would leak through
+        // analogues again.
         HP_EARLY_STOP => Some(HParams {
             // A ceiling, not a target. It has to sit well above the best
             // schedule or early stopping cannot reach it: at 24,000 this
@@ -463,6 +472,7 @@ pub fn train_explicit(data: &Dataset, spec: &NanoSpec, a: Arch, hp: HParams) -> 
     let mut probe = init_weights(spec, a, &hp);
     let mut best_score = i64::MIN;
     let mut best_steps = hp.eval_every.max(1);
+    let pairs = val_pairs(data, val, &spec.seed, VAL_PAIRS);
     run_span(
         data,
         fit,
@@ -470,7 +480,7 @@ pub fn train_explicit(data: &Dataset, spec: &NanoSpec, a: Arch, hp: HParams) -> 
         &hp,
         spec,
         hp.steps,
-        Some((val, &mut best_score, &mut best_steps)),
+        Some(Watch { pairs: &pairs, data, best_score: &mut best_score, best_steps: &mut best_steps }),
     );
 
     // Pass 2: start again from the same seed and train on every row, including
@@ -497,31 +507,92 @@ fn init_weights(spec: &NanoSpec, a: Arch, hp: &HParams) -> Weights {
     }
 }
 
-/// How well the model ranks a held-out slice, as the scaled Spearman the chain
-/// itself pays on.
+/// Pairs of validation rows whose scored values differ, chosen from the seed.
 ///
-/// The metric matters more than the slice. Measured on EGFR, absolute error on
-/// held-out rows falls monotonically out to 24,000 steps — on a random slice and
-/// on a back-dated one alike — while rank correlation on rows published after
-/// the cutoff peaks near 1,000 steps and then collapses. Stopping on error
-/// therefore selects the worst available model. The model goes on calibrating
-/// its magnitudes long after it has stopped ordering compounds correctly, and
-/// ordering is the whole product: a screening list is a ranking.
+/// This is the stopping metric's whole input, and it is fixed before training
+/// starts so every evaluation is measured against exactly the same question.
 ///
-/// So the stopping rule optimises exactly what `RULE_SPEARMAN_TOPK` rewards.
-/// Any gap between the two is a gap a miner would be paid to exploit.
-fn val_rank(w: &Weights, data: &Dataset, idx: &[u32]) -> Option<i64> {
+/// Pairs with equal values are skipped at selection: they say nothing about
+/// ordering, and leaving them in would dilute the signal with rows that cannot
+/// be got right or wrong.
+/// How many validation pairs the stopping rule judges on.
+///
+/// Each pair costs two predictions, so this is also the cost of an evaluation:
+/// 2,048 pairs against a validation slice of twelve thousand rows is a sixth of
+/// the work of scoring the slice outright, and needs no sort.
+pub const VAL_PAIRS: usize = 2_048;
+
+/// What the first pass watches while it trains.
+struct Watch<'a> {
+    pairs: &'a [(u32, u32)],
+    data: &'a Dataset,
+    best_score: &'a mut i64,
+    best_steps: &'a mut u32,
+}
+
+fn val_pairs(data: &Dataset, idx: &[u32], seed: &[u8; 32], want: usize) -> Vec<(u32, u32)> {
     if idx.len() < 2 {
+        return Vec::new();
+    }
+    let mut st = Stream::new("MATTER/VALPAIRS", seed);
+    let mut out = Vec::with_capacity(want);
+    // Bounded attempts: a column that is almost all ties would otherwise spin.
+    for _ in 0..want * 4 {
+        if out.len() >= want {
+            break;
+        }
+        let a = idx[st.below(idx.len() as u32) as usize];
+        let b = idx[st.below(idx.len() as u32) as usize];
+        if a == b {
+            continue;
+        }
+        if data.rows[a as usize].value == data.rows[b as usize].value {
+            continue;
+        }
+        out.push((a, b));
+    }
+    out
+}
+
+/// How many of those pairs the model puts in the right order, as concordant
+/// minus discordant.
+///
+/// This is Kendall's tau over a fixed sample, and it exists because the exact
+/// rank correlation cannot be computed where the work actually happens. The
+/// reference sorts the validation slice and finishes in 128-bit arithmetic with
+/// an integer square root; on a GPU that is a sort and a wide-integer routine
+/// per nano per evaluation, for thousands of nanos at once, and the whole point
+/// of the architecture is that a nano's weights stay in shared memory and never
+/// leave. Counting ordered pairs needs no sort, no wide arithmetic and no square
+/// root — just a comparison — and it only predicts the rows the pairs name,
+/// rather than the entire slice.
+///
+/// It measures ordering directly, which is what matters: absolute error on
+/// held-out rows falls for as long as training continues, while the ability to
+/// rank peaks early and then collapses, so a stopping rule built on error picks
+/// the worst available model.
+fn val_concordance(w: &Weights, data: &Dataset, pairs: &[(u32, u32)]) -> Option<i64> {
+    if pairs.is_empty() {
         return None;
     }
-    let mut pred = Vec::with_capacity(idx.len());
-    let mut truth = Vec::with_capacity(idx.len());
-    for &i in idx {
-        let row = &data.rows[i as usize];
-        pred.push(w.predict(&row.bits));
-        truth.push(row.value);
+    let mut net: i64 = 0;
+    for &(a, b) in pairs {
+        let ra = &data.rows[a as usize];
+        let rb = &data.rows[b as usize];
+        let dp = w.predict(&ra.bits) as i64 - w.predict(&rb.bits) as i64;
+        let dt = ra.value as i64 - rb.value as i64;
+        // A prediction that ties says nothing, and must not count as correct:
+        // a model that predicts one constant would otherwise score perfectly.
+        if dp == 0 {
+            continue;
+        }
+        if (dp > 0) == (dt > 0) {
+            net += 1;
+        } else {
+            net -= 1;
+        }
     }
-    matter_core::score::spearman_scaled(&pred, &truth)
+    Some(net)
 }
 
 /// Train `w` for `steps` samples drawn from `idx`.
@@ -540,7 +611,7 @@ fn run_span(
     hp: &HParams,
     spec: &NanoSpec,
     steps: u32,
-    mut watch: Option<(&[u32], &mut i64, &mut u32)>,
+    mut watch: Option<Watch>,
 ) {
     if idx.is_empty() {
         return;
@@ -600,12 +671,12 @@ fn run_span(
             }
         }
 
-        if let Some((val, best_score, best_steps)) = watch.as_mut() {
+        if let Some(wa) = watch.as_mut() {
             if hp.eval_every > 0 && (step + 1) % hp.eval_every as usize == 0 {
-                if let Some(rho) = val_rank(w, data, val) {
-                    if rho > **best_score {
-                        **best_score = rho;
-                        **best_steps = step as u32 + 1;
+                if let Some(score) = val_concordance(w, wa.data, wa.pairs) {
+                    if score > *wa.best_score {
+                        *wa.best_score = score;
+                        *wa.best_steps = step as u32 + 1;
                     }
                 }
             }
@@ -728,5 +799,74 @@ mod rounding {
             mean.abs() < 200,
             "weights drifted to a mean of {mean}; an unbiased update stays near zero"
         );
+    }
+}
+
+#[cfg(test)]
+mod stopping {
+    use super::*;
+
+    fn tiny() -> Dataset {
+        synth::dataset(matter_core::hash::tagged("MATTER/TEST", &[b"stop"]), 400, 0)
+    }
+
+    #[test]
+    fn a_constant_prediction_scores_nothing() {
+        // The stopping rule must not reward a model that says the same thing
+        // about every compound. Scored on predictions alone, ties have to count
+        // as neither right nor wrong: counting them as correct would make the
+        // degenerate model look perfect and the rule would stop there.
+        let data = tiny();
+        let idx: Vec<u32> = (0..data.rows.len() as u32).collect();
+        let pairs = val_pairs(&data, &idx, &[3u8; 32], 256);
+        assert!(pairs.len() > 100, "there should be plenty of unequal pairs");
+
+        let spec = NanoSpec {
+            task_id: [0u8; 32],
+            seed: [4u8; 32],
+            arch_id: ARCH_FP1024_H16,
+            hparam_id: HP_DEFAULT,
+            data_hash: data.hash(),
+            code_version: matter_core::types::TRAINER_CODE_VERSION,
+        };
+        // Weights of all zero predict the same value for every input.
+        let mut w = train_explicit(
+            &data,
+            &spec,
+            arch(ARCH_FP1024_H16).unwrap(),
+            HParams { steps: 0, init_range: 0, ..hparams(HP_DEFAULT).unwrap() },
+        )
+        .expect("initialises");
+        w.w1.iter_mut().for_each(|x| *x = 0);
+        w.w2.iter_mut().for_each(|x| *x = 0);
+        w.b1.iter_mut().for_each(|x| *x = 0);
+        w.b2 = 0;
+        assert_eq!(val_concordance(&w, &data, &pairs), Some(0), "a flat model orders nothing");
+    }
+
+    #[test]
+    fn pairs_never_compare_equal_values() {
+        // A pair whose scored values match cannot be got right or wrong, so
+        // including it would only dilute the measurement.
+        let data = tiny();
+        let idx: Vec<u32> = (0..data.rows.len() as u32).collect();
+        for (a, b) in val_pairs(&data, &idx, &[7u8; 32], 512) {
+            assert_ne!(a, b);
+            assert_ne!(data.rows[a as usize].value, data.rows[b as usize].value);
+        }
+    }
+
+    #[test]
+    fn the_same_seed_always_picks_the_same_pairs() {
+        // The pairs are part of what every node must reproduce: two nodes that
+        // sampled differently would stop at different steps and compute
+        // different weights for the same nano.
+        let data = tiny();
+        let idx: Vec<u32> = (0..data.rows.len() as u32).collect();
+        let a = val_pairs(&data, &idx, &[11u8; 32], 300);
+        let b = val_pairs(&data, &idx, &[11u8; 32], 300);
+        let c = val_pairs(&data, &idx, &[12u8; 32], 300);
+        assert_eq!(a, b, "the same seed must give the same pairs");
+        assert_ne!(a, c, "a different seed should give different pairs");
     }
 }
