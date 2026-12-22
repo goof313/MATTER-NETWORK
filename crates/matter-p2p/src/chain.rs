@@ -32,4 +32,28 @@ pub trait ChainView: Send + 'static {
     fn tx(&self, id: &Hash32) -> Option<Tx>;
     fn accept_block(&mut self, b: Block) -> Result<(), Reject>;
     fn accept_tx(&mut self, t: Tx) -> Result<(), Reject>;
+
+    /// The raw bytes of a dataset this node holds, for serving to a peer.
+    ///
+    /// Datasets are named by the hash of their contents, so serving one to
+    /// anybody who asks gives nothing away and cannot be abused to poison them:
+    /// the asker checks what arrives against the name it asked for.
+    fn dataset_raw(&mut self, _hash: &Hash32) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Keep a dataset received from a peer, if the bytes are the ones asked
+    /// for. Returns false when they are not, and the sender is penalised.
+    fn dataset_store(&mut self, _hash: &Hash32, _bytes: &[u8]) -> bool {
+        false
+    }
+
+    /// The dataset the epoch's open task needs and this node does not have.
+    ///
+    /// A block mined during an open task's epoch must be trained on that task's
+    /// data, so a node without it can neither mine nor verify anyone else's
+    /// blocks and simply drops off the chain until the epoch ends.
+    fn missing_dataset(&mut self) -> Option<Hash32> {
+        None
+    }
 }

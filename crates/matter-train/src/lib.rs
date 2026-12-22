@@ -239,6 +239,37 @@ pub const HP_DEFAULT: u16 = 1;
 /// `hparam_id = 3`: validated early stopping plus weight decay.
 pub const HP_EARLY_STOP: u16 = 3;
 
+/// The schedule the chain mines and verifies with.
+///
+/// One name, because this value has to be identical in the work a node hands
+/// out, the loop a miner runs, and the retraining a verifier does — and it was
+/// previously written out as a literal in a dozen places across the node, the
+/// RPC and the miner. A copy of a consensus value in every file is a copy that
+/// can disagree with the others, and one of them did: SWARMTR's self-test
+/// trained the fixed-length schedule while claiming the validated one, and
+/// reported six working GPUs as broken.
+///
+/// It is `HP_EARLY_STOP` because `HP_DEFAULT` does not produce models worth
+/// mining. Measured on fifteen pooled cancer targets, the fixed-length schedule
+/// reaches 0.071 rank correlation on compounds published after the cutoff while
+/// ranking by molecular size alone reaches 0.208; the validated schedule reaches
+/// 0.317. A network running the fixed-length schedule would mine, confirm and
+/// pay correctly while producing nothing of scientific value, which is the one
+/// thing it exists to do.
+///
+/// It costs roughly twenty times as much work per nano — two passes plus the
+/// evaluations between them. Measured on the idle dataset, 39 ms against 695 ms.
+/// Difficulty absorbs that, and fewer useful nanos beat many useless ones.
+///
+/// Known waste, not yet fixed: the ceiling is a fixed step count, which is about
+/// five epochs over the pooled cancer panel and two hundred and fifty over the
+/// idle set. A ceiling in epochs would cost a fraction of this and cover both,
+/// and early stopping already finds the real optimum inside it either way — so
+/// this is expense rather than error. It is a consensus change that wants its
+/// own verification on real cards, which is why it is recorded here instead of
+/// being slipped in alongside one that has already been checked.
+pub const HP_CONSENSUS: u16 = HP_EARLY_STOP;
+
 pub fn arch(id: u16) -> Option<Arch> {
     match id {
         ARCH_FP1024_H16 => Some(Arch { n_in: 1024, n_hidden: 16 }),

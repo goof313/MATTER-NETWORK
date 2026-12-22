@@ -462,7 +462,7 @@ pub fn genesis_header(authority: &Address) -> BlockHeader {
             // find that out at the handshake rather than at block 1.
             seed: tagged("MATTER/GENESIS", &[&authority.0, &params::GENESIS_FAUCET.to_be_bytes()]),
             arch_id: matter_train::ARCH_FP1024_H16,
-            hparam_id: matter_train::HP_DEFAULT,
+            hparam_id: matter_train::HP_CONSENSUS,
             data_hash: [0u8; 32],
             code_version: matter_core::types::TRAINER_CODE_VERSION,
         },

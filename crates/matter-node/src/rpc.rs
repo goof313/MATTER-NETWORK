@@ -249,7 +249,7 @@ async fn work(State(api): State<Api>) -> ApiResult {
                 // node generates for itself and nobody has to download.
                 "dataset_url": dataset_url,
                 "arch_id": matter_train::ARCH_FP1024_H16,
-                "hparam_id": matter_train::HP_DEFAULT,
+                "hparam_id": matter_train::HP_CONSENSUS,
             })
         })
         .await
@@ -339,7 +339,7 @@ async fn submit_work(State(api): State<Api>, Json(body): Json<WorkFound>) -> Api
     use matter_core::block::{meets_target, pot_seed};
     use matter_core::types::NanoSpec;
     use matter_train::ARCH_FP1024_H16;
-    use matter_train::HP_DEFAULT;
+    use matter_train::HP_CONSENSUS;
 
     let miner = Address::parse(&body.miner).map_err(|_| bad("that is not a MATTER address"))?;
     let prev: Hash32 = unhex(&body.prev)
@@ -364,7 +364,7 @@ async fn submit_work(State(api): State<Api>, Json(body): Json<WorkFound>) -> Api
         task_id: work.task_id,
         seed: pot_seed(&work.prev, &miner, body.nonce, &work.task_id),
         arch_id: ARCH_FP1024_H16,
-        hparam_id: HP_DEFAULT,
+        hparam_id: HP_CONSENSUS,
         data_hash: work.data_hash,
         code_version: matter_core::types::TRAINER_CODE_VERSION,
     };
@@ -373,7 +373,7 @@ async fn submit_work(State(api): State<Api>, Json(body): Json<WorkFound>) -> Api
     // must not stall every other request.
     let spec_for_train = spec;
     let weights_hash = tokio::task::spawn_blocking(move || {
-        matter_train::train(&data, &spec_for_train, ARCH_FP1024_H16, HP_DEFAULT).map(|w| w.hash())
+        matter_train::train(&data, &spec_for_train, ARCH_FP1024_H16, HP_CONSENSUS).map(|w| w.hash())
     })
     .await
     .map_err(|_| bad("verification did not finish"))?

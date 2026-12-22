@@ -27,7 +27,7 @@ use matter_core::{params, target_from_difficulty, BlockHeader, Tx, TxBody, TxKin
 use matter_node::chain::{close_epoch, required_difficulty, Block};
 use matter_node::{genesis, swarm, Assessment, Datasets, DiskKv, NodeChain, State, Swarm};
 use matter_p2p::{ChainView, Config, Service};
-use matter_train::{predict_all, synth, train, Dataset, ARCH_FP1024_H16, HP_DEFAULT};
+use matter_train::{predict_all, synth, train, Dataset, ARCH_FP1024_H16, HP_CONSENSUS};
 
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -200,11 +200,11 @@ fn mine_block(
             task_id,
             seed: pot_seed(&prev, &miner, nonce, &task_id),
             arch_id: ARCH_FP1024_H16,
-            hparam_id: HP_DEFAULT,
+            hparam_id: HP_CONSENSUS,
             data_hash: data.hash(),
             code_version: matter_core::types::TRAINER_CODE_VERSION,
         };
-        let w = train(data, &spec, ARCH_FP1024_H16, HP_DEFAULT).map_err(|e| format!("{e:?}"))?;
+        let w = train(data, &spec, ARCH_FP1024_H16, HP_CONSENSUS).map_err(|e| format!("{e:?}"))?;
         let wh = w.hash();
         if !matter_core::block::meets_target(&wh, &target) {
             continue;
@@ -317,12 +317,12 @@ fn demo(dir: &Path) -> Result<(), String> {
             task_id: task.id(),
             seed: tagged("MATTER/DEMOSWARM", &[&[i as u8]]),
             arch_id: ARCH_FP1024_H16,
-            hparam_id: HP_DEFAULT,
+            hparam_id: HP_CONSENSUS,
             data_hash: train_set.hash(),
             code_version: matter_core::types::TRAINER_CODE_VERSION,
         };
         let t = Instant::now();
-        let w = train(&train_set, &spec, ARCH_FP1024_H16, HP_DEFAULT).map_err(|e| format!("{e:?}"))?;
+        let w = train(&train_set, &spec, ARCH_FP1024_H16, HP_CONSENSUS).map_err(|e| format!("{e:?}"))?;
         let preds = predict_all(&w, &scored);
         let rho = spearman_scaled(&preds, &truth).unwrap_or(0);
         let f = Finding { nano: spec, miner: m.address(), predictions: preds, weights_hash: w.hash() };
@@ -546,11 +546,11 @@ async fn mine_loop(svc: Arc<Service<NodeChain<DiskKv>>>, sk: SecretKey, datasets
                         task_id,
                         seed: pot_seed(&prev, &miner, nonce, &task_id),
                         arch_id: ARCH_FP1024_H16,
-                        hparam_id: HP_DEFAULT,
+                        hparam_id: HP_CONSENSUS,
                         data_hash,
                         code_version: matter_core::types::TRAINER_CODE_VERSION,
                     };
-                    let Ok(w) = train(&data, &spec, ARCH_FP1024_H16, HP_DEFAULT) else { return None };
+                    let Ok(w) = train(&data, &spec, ARCH_FP1024_H16, HP_CONSENSUS) else { return None };
                     let wh = w.hash();
                     if matter_core::block::meets_target(&wh, &target) {
                         return Some((spec, wh, nonce, trained));

@@ -282,3 +282,72 @@ fn a_heavier_branch_wins_and_the_chain_reorganises() {
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&rival_dir).ok();
 }
+
+/// A node that does not have a task's dataset must be able to get it.
+///
+/// A block mined during an open task's epoch has to be trained on that task's
+/// data, so a node without it can neither mine nor check anybody else's blocks:
+/// it drops off the chain until the epoch ends. Nothing distributed the data
+/// either — a task carried a URL that nothing ever fetched, so in practice only
+/// whoever already had the file on disk could work a task at all, and a URL that
+/// stopped answering would have stalled every node at once.
+///
+/// Datasets are named by the hash of their contents, which is what lets one be
+/// fetched from a stranger: the bytes either hash to the name asked for or they
+/// are thrown away and the sender is penalised.
+#[test]
+fn a_dataset_can_be_served_and_stored_by_its_hash() {
+    let dir = tmp("dsfetch");
+    let authority = SecretKey::from_seed(tagged("MATTER/TEST", &[b"auth"]));
+    let idle = matter_train::synth::idle();
+
+    // A node that holds a dataset on disk can serve its exact bytes.
+    let server_dir = dir.join("server");
+    std::fs::create_dir_all(server_dir.join("datasets")).unwrap();
+    let task_data = matter_train::synth::dataset([42u8; 32], 500, 0);
+    let csv = task_data.to_csv();
+    let h = task_data.hash();
+    std::fs::write(server_dir.join("datasets").join(format!("{}.csv", matter_core::hash::hex(&h))), &csv).unwrap();
+    let mut server = make_chain(&server_dir, &idle, &authority);
+
+    let raw = matter_p2p::ChainView::dataset_raw(&mut server, &h).expect("a held dataset can be served");
+    assert_eq!(raw, csv.as_bytes(), "the exact bytes, not a re-encoding of the parsed form");
+
+    // A node without it starts out unable to use it.
+    let client_dir = dir.join("client");
+    std::fs::create_dir_all(&client_dir).unwrap();
+    let mut client = make_chain(&client_dir, &idle, &authority);
+    assert!(
+        matter_p2p::ChainView::dataset_raw(&mut client, &h).is_none(),
+        "the second node should not have it yet"
+    );
+
+    // Given the right bytes it keeps them, and can then serve them on.
+    assert!(matter_p2p::ChainView::dataset_store(&mut client, &h, &raw), "the correct bytes are accepted");
+    assert_eq!(
+        matter_p2p::ChainView::dataset_raw(&mut client, &h).as_deref(),
+        Some(csv.as_bytes()),
+        "and are available afterwards"
+    );
+
+    // Bytes that are not what was asked for are refused, whatever they are.
+    // This is the whole of the security argument for fetching from strangers:
+    // a peer cannot substitute different data, because the name is the hash.
+    let other = matter_train::synth::dataset([43u8; 32], 500, 0).to_csv();
+    std::fs::create_dir_all(dir.join("third")).unwrap();
+    let mut third = make_chain(&dir.join("third"), &idle, &authority);
+    assert!(
+        !matter_p2p::ChainView::dataset_store(&mut third, &h, other.as_bytes()),
+        "a different dataset must not be accepted under this hash"
+    );
+    assert!(
+        !matter_p2p::ChainView::dataset_store(&mut third, &h, b"not a dataset at all"),
+        "nor must rubbish"
+    );
+    assert!(
+        matter_p2p::ChainView::dataset_raw(&mut third, &h).is_none(),
+        "and nothing is left behind by a rejected transfer"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}

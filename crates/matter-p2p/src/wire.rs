@@ -83,7 +83,40 @@ pub enum Msg {
     Headers(Vec<BlockHeader>),
     /// Asked for something this node does not have, so the asker stops waiting.
     NotFound(Vec<Inv>),
+    /// Ask a peer for one chunk of a dataset, by the hash of the whole thing.
+    ///
+    /// A block mined during a task's epoch must be trained on that task's data,
+    /// so a node that cannot get the data can neither mine nor check anyone
+    /// else's blocks. Tasks carried a URL that nothing fetched, which meant in
+    /// practice that only whoever already had the file could work a task, and a
+    /// URL that stopped answering would have stalled every node at once.
+    ///
+    /// Datasets are named by the hash of their contents, so they can be fetched
+    /// from anyone: a peer either sends bytes that hash to the name asked for,
+    /// or what it sends is discarded. Nothing else about the peer matters.
+    GetDataset {
+        hash: Hash32,
+        chunk: u32,
+    },
+    /// One chunk of a dataset, with how many there are in total.
+    DatasetChunk {
+        hash: Hash32,
+        chunk: u32,
+        chunks: u32,
+        bytes: Vec<u8>,
+    },
 }
+
+/// Bytes of a dataset carried in one message.
+///
+/// Small enough that a peer cannot be made to buffer much for a request that is
+/// never completed, and large enough that a sizeable dataset does not take
+/// thousands of round trips.
+pub const DATASET_CHUNK: usize = 1 << 20;
+
+/// The most chunks a dataset may be split into, which bounds how large one can
+/// be at 4 GiB and bounds what a peer will try to assemble.
+pub const MAX_DATASET_CHUNKS: u32 = 4096;
 
 const K_HELLO: u8 = 1;
 const K_HELLO_ACK: u8 = 2;
@@ -98,6 +131,8 @@ const K_TX: u8 = 10;
 const K_GET_HEADERS: u8 = 11;
 const K_HEADERS: u8 = 12;
 const K_NOT_FOUND: u8 = 13;
+const K_GET_DATASET: u8 = 14;
+const K_DATASET_CHUNK: u8 = 15;
 
 fn enc_hello(e: &mut Enc, h: &Hello) {
     e.u16(h.version).fixed(&h.network).u64(h.nonce).u64(h.height).fixed(&h.tip).u16(h.listen_port).str(&h.agent);
@@ -190,6 +225,8 @@ impl Msg {
             Msg::GetHeaders { .. } => K_GET_HEADERS,
             Msg::Headers(_) => K_HEADERS,
             Msg::NotFound(_) => K_NOT_FOUND,
+            Msg::GetDataset { .. } => K_GET_DATASET,
+            Msg::DatasetChunk { .. } => K_DATASET_CHUNK,
         }
     }
 
@@ -209,6 +246,8 @@ impl Msg {
             Msg::GetHeaders { .. } => "get-headers",
             Msg::Headers(_) => "headers",
             Msg::NotFound(_) => "not-found",
+            Msg::GetDataset { .. } => "get-dataset",
+            Msg::DatasetChunk { .. } => "dataset-chunk",
         }
     }
 
@@ -241,6 +280,12 @@ impl Msg {
                 for h in v {
                     e.bytes(&h.encode());
                 }
+            }
+            Msg::GetDataset { hash, chunk } => {
+                e.fixed(hash).u32(*chunk);
+            }
+            Msg::DatasetChunk { hash, chunk, chunks, bytes } => {
+                e.fixed(hash).u32(*chunk).u32(*chunks).bytes(bytes);
             }
         }
         e.finish()
@@ -291,6 +336,22 @@ impl Msg {
                     v.push(BlockHeader::decode(&d.bytes()?)?);
                 }
                 Msg::Headers(v)
+            }
+            K_GET_DATASET => Msg::GetDataset { hash: d.hash32()?, chunk: d.u32()? },
+            K_DATASET_CHUNK => {
+                let hash = d.hash32()?;
+                let chunk = d.u32()?;
+                let chunks = d.u32()?;
+                // Checked before the bytes are taken, so a peer cannot describe
+                // a dataset larger than anything will ever be asked to hold.
+                if chunks == 0 || chunks > MAX_DATASET_CHUNKS || chunk >= chunks {
+                    return Err(DecErr::Bad);
+                }
+                let bytes = d.bytes()?;
+                if bytes.len() > DATASET_CHUNK {
+                    return Err(DecErr::Bad);
+                }
+                Msg::DatasetChunk { hash, chunk, chunks, bytes }
             }
             _ => return Err(DecErr::Bad),
         };

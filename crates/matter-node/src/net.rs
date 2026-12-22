@@ -57,6 +57,40 @@ impl Datasets {
         self.cache.insert(d.hash(), Arc::new(d));
     }
 
+    /// The raw bytes of a dataset this node holds, for serving to a peer.
+    ///
+    /// Read from the file rather than re-encoded from the parsed form: a peer
+    /// checks what it receives against the hash, and only the exact bytes that
+    /// produced that hash will do.
+    pub fn raw(&self, h: &Hash32) -> Option<Vec<u8>> {
+        std::fs::read(self.dir.join(format!("{}.csv", hex(h)))).ok()
+    }
+
+    /// Store a dataset received from a peer, keeping it only if the bytes are
+    /// the ones asked for.
+    ///
+    /// This is what makes fetching from strangers safe. A dataset is named by
+    /// the hash of its contents, so a peer cannot substitute different data: it
+    /// either sends the bytes that hash to the name, or what it sends is thrown
+    /// away. Nothing else about the peer has to be trusted.
+    pub fn store(&mut self, h: &Hash32, bytes: &[u8]) -> bool {
+        let Ok(text) = std::str::from_utf8(bytes) else { return false };
+        let Ok(d) = Dataset::from_csv(text, self.n_bits) else { return false };
+        if d.hash() != *h {
+            return false;
+        }
+        std::fs::create_dir_all(&self.dir).ok();
+        if std::fs::write(self.dir.join(format!("{}.csv", hex(h))), bytes).is_err() {
+            return false;
+        }
+        self.cache.insert(*h, Arc::new(d));
+        true
+    }
+
+    pub fn has(&self, h: &Hash32) -> bool {
+        self.cache.contains_key(h) || self.dir.join(format!("{}.csv", hex(h))).exists()
+    }
+
     pub fn get(&mut self, h: &Hash32) -> Option<Arc<Dataset>> {
         if let Some(d) = self.cache.get(h) {
             return Some(d.clone());
@@ -119,6 +153,27 @@ impl<K: Kv> NodeChain<K> {
     pub fn new(mut kv: K, datasets: Datasets) -> Option<Self> {
         let genesis = State::new(&mut kv).header_at(0)?.id();
         Some(NodeChain { kv, genesis, datasets, mempool: HashMap::new() })
+    }
+
+    /// The datasets this node holds. The network task serves them to peers and
+    /// fills in the ones a task needs.
+    pub fn datasets_mut(&mut self) -> &mut Datasets {
+        &mut self.datasets
+    }
+
+    /// The dataset the epoch's open task needs, if this node does not have it.
+    ///
+    /// A block during an open task's epoch must be trained on that task's data,
+    /// so a node without it can neither mine nor check anybody else's blocks: it
+    /// drops off the chain until the epoch ends. Nothing distributed the data,
+    /// either — a task carried a URL that nothing ever fetched, so in practice a
+    /// task could only be worked by whoever already had the file on disk.
+    pub fn missing_task_dataset(&mut self) -> Option<Hash32> {
+        let work = self.mining_work();
+        if self.datasets.has(&work.data_hash) {
+            return None;
+        }
+        Some(work.data_hash)
     }
 
     /// Direct access to chain state, for the commands that set a chain up
@@ -673,5 +728,17 @@ impl<K: Kv + Send + 'static> ChainView for NodeChain<K> {
         }
         self.mempool.insert(id, t);
         Ok(())
+    }
+
+    fn dataset_raw(&mut self, hash: &Hash32) -> Option<Vec<u8>> {
+        self.datasets.raw(hash)
+    }
+
+    fn dataset_store(&mut self, hash: &Hash32, bytes: &[u8]) -> bool {
+        self.datasets.store(hash, bytes)
+    }
+
+    fn missing_dataset(&mut self) -> Option<Hash32> {
+        self.missing_task_dataset()
     }
 }

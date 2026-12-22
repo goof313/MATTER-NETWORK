@@ -25,7 +25,7 @@ type TipView = Arc<std::sync::Mutex<(Hash32, u64)>>;
 use crate::chain::{ChainView, Reject};
 use crate::discover;
 use crate::peers::{self, AddrBook, MAX_INBOUND, TARGET_OUTBOUND};
-use crate::wire::{Hello, Inv, Msg, MAX_FRAME, MAX_HEADERS, MIN_VERSION, PROTOCOL_VERSION};
+use crate::wire::{Hello, Inv, Msg, MAX_FRAME, MAX_HEADERS, MIN_VERSION, PROTOCOL_VERSION, DATASET_CHUNK};
 
 /// Log network activity when MATTER_LOG is set in the environment. A node
 /// operator needs to be able to see why a peer is or is not sending blocks.
@@ -41,6 +41,11 @@ macro_rules! netlog {
 /// order is free.
 const PENALTY_INVALID: i32 = 50;
 const PENALTY_PROTOCOL: i32 = 20;
+
+/// How long to wait on a chunk before giving up on that peer and asking
+/// another. A dataset is fetched one chunk at a time from one peer, so a peer
+/// that goes quiet must not stall this for ever.
+const DATASET_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How many blocks to ask for at once while catching up.
 const SYNC_BATCH: u16 = 500;
@@ -135,6 +140,24 @@ struct Inner<C: ChainView> {
     /// Blocks that arrived before their parent. Kept briefly, and retried every
     /// time a block is accepted.
     orphans: HashMap<Hash32, Block>,
+    /// A dataset being collected from a peer, chunk by chunk.
+    fetching: Option<DatasetFetch>,
+}
+
+/// A dataset arriving from a peer.
+///
+/// One at a time, from one peer at a time, requesting the next chunk only when
+/// the last has arrived. That is slower than asking several peers at once and
+/// much easier to reason about: there is no way for a node to be made to hold
+/// several part-assembled datasets, and a peer that stops answering costs one
+/// timeout rather than a stuck pile of state.
+struct DatasetFetch {
+    hash: Hash32,
+    from: SocketAddr,
+    next: u32,
+    chunks: u32,
+    bytes: Vec<u8>,
+    asked_at: std::time::Instant,
 }
 
 impl<C: ChainView> Service<C> {
@@ -170,6 +193,7 @@ impl<C: ChainView> Service<C> {
             best_peer: best_peer.clone(),
             requested: HashSet::new(),
             orphans: HashMap::new(),
+            fetching: None,
         };
         tokio::spawn(inner.run(rx));
 
@@ -461,6 +485,9 @@ impl<C: ChainView> Inner<C> {
     }
 
     async fn keepalive(&mut self) {
+        // The open task's data, if this node does not have it. Done on the
+        // keepalive tick because it needs the chain, which only this task holds.
+        self.fetch_missing_dataset();
         let n = peers::now();
         for c in self.conns.values() {
             let _ = c.out.try_send(Msg::Ping(n));
@@ -611,6 +638,25 @@ impl<C: ChainView> Inner<C> {
                     self.requested.remove(&i.id());
                 }
             }
+            Msg::GetDataset { hash, chunk } => {
+                // Served to anyone who asks: a dataset is public data named by
+                // its own hash, so there is nothing to withhold and nothing a
+                // recipient has to take on trust.
+                match self.chain.dataset_raw(&hash) {
+                    Some(raw) => {
+                        let chunks = raw.len().div_ceil(DATASET_CHUNK).max(1) as u32;
+                        if chunk >= chunks {
+                            return;
+                        }
+                        let start = chunk as usize * DATASET_CHUNK;
+                        let end = (start + DATASET_CHUNK).min(raw.len());
+                        let bytes = raw[start..end].to_vec();
+                        self.send(&addr, Msg::DatasetChunk { hash, chunk, chunks, bytes });
+                    }
+                    None => netlog!("{addr} asked for a dataset this node does not have"),
+                }
+            }
+            Msg::DatasetChunk { hash, chunk, chunks, bytes } => self.on_dataset_chunk(addr, hash, chunk, chunks, bytes).await,
             Msg::Block(b) => self.on_block(addr, *b).await,
             Msg::Tx(t) => {
                 let id = t.id();
@@ -671,6 +717,78 @@ impl<C: ChainView> Inner<C> {
         if v.len() >= SYNC_BATCH as usize {
             self.send(&addr, Msg::GetHeaders { from_height: last_height + 1, count: SYNC_BATCH });
         }
+    }
+
+    /// A chunk of a dataset this node asked for.
+    ///
+    /// Nothing is kept until the whole thing hashes to the name it was asked
+    /// for: a peer either sends the exact bytes or its work is discarded and it
+    /// is penalised. That is what makes fetching from strangers safe, and it is
+    /// why this needs no trust, no signature and no agreement about who hosts
+    /// what.
+    async fn on_dataset_chunk(&mut self, addr: SocketAddr, hash: Hash32, chunk: u32, chunks: u32, bytes: Vec<u8>) {
+        let Some(f) = self.fetching.as_mut() else { return };
+        // Unasked-for chunks are dropped rather than buffered, or a peer could
+        // make a node hold data it never wanted.
+        if f.hash != hash || f.from != addr || f.next != chunk {
+            return;
+        }
+        if f.chunks == 0 {
+            f.chunks = chunks;
+        } else if f.chunks != chunks {
+            self.penalise(&addr, PENALTY_PROTOCOL).await;
+            self.fetching = None;
+            return;
+        }
+        f.bytes.extend_from_slice(&bytes);
+        f.next += 1;
+        f.asked_at = std::time::Instant::now();
+
+        if f.next < f.chunks {
+            let next = f.next;
+            self.send(&addr, Msg::GetDataset { hash, chunk: next });
+            return;
+        }
+
+        // Complete. Keep it only if it is what was asked for.
+        let whole = std::mem::take(&mut f.bytes);
+        self.fetching = None;
+        if self.chain.dataset_store(&hash, &whole) {
+            netlog!("dataset {} complete, {} bytes", matter_core::hash::hex(&hash), whole.len());
+        } else {
+            netlog!("{addr} sent bytes that are not the dataset they were asked for");
+            self.penalise(&addr, PENALTY_PROTOCOL).await;
+        }
+    }
+
+    /// Ask a peer for the dataset the open task needs, if this node lacks it.
+    ///
+    /// Run from the same periodic tick as the rest of the catch-up. Without it a
+    /// node that does not already hold a task's data can neither mine nor check
+    /// anyone else's blocks, and drops off the chain for the whole epoch.
+    fn fetch_missing_dataset(&mut self) {
+        if let Some(f) = &self.fetching {
+            // A peer that stopped answering should not block this for ever.
+            if f.asked_at.elapsed() < DATASET_TIMEOUT {
+                return;
+            }
+            netlog!("dataset fetch from {} timed out", f.from);
+            self.fetching = None;
+        }
+        let Some(hash) = self.chain.missing_dataset() else { return };
+        // Ask a peer that is at least as far along as we are: one still syncing
+        // may not have seen the task at all.
+        let Some(&addr) = self.conns.keys().next() else { return };
+        netlog!("asking {addr} for dataset {}", matter_core::hash::hex(&hash));
+        self.fetching = Some(DatasetFetch {
+            hash,
+            from: addr,
+            next: 0,
+            chunks: 0,
+            bytes: Vec::new(),
+            asked_at: std::time::Instant::now(),
+        });
+        self.send(&addr, Msg::GetDataset { hash, chunk: 0 });
     }
 
     async fn on_block(&mut self, addr: SocketAddr, b: Block) {

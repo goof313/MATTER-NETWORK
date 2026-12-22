@@ -226,7 +226,7 @@ mod tests {
                 task_id: [1u8; 32],
                 seed: tagged("SWARM/NANO", &[&[i as u8]]),
                 arch_id: matter_train::ARCH_FP1024_H16,
-                hparam_id: matter_train::HP_DEFAULT,
+                hparam_id: matter_train::HP_CONSENSUS,
                 data_hash: data.hash(),
                 code_version: matter_core::types::TRAINER_CODE_VERSION,
             })
