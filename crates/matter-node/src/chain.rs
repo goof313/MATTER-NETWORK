@@ -78,6 +78,9 @@ pub enum TxErr {
         need: u64,
         have: u64,
     },
+    /// Nobody has been named as the next authority, so there is nothing to
+    /// accept. Also returned when the accepting account is not the one named.
+    NoPendingAuthority,
     /// Only the task authority may post tasks.
     NotAuthority,
     /// A task already exists for that epoch, or the epoch has passed.
@@ -268,6 +271,40 @@ pub(crate) fn apply_tx<K: Kv>(st: &mut State<K>, tx: &Tx, h: &BlockHeader) -> Re
 
     match &tx.body.kind {
         TxKind::Transfer { to, amount } => st.credit(to, *amount),
+
+        // Handing the authority on. The proposal costs the current authority a
+        // fee and changes nothing by itself; the acceptance is what moves it.
+        //
+        // The successor pays its own acceptance fee, so it must hold a little
+        // MATTER before the handover can finish — fund it first. That is not an
+        // accident of the fee rule but the point of it: an account that cannot
+        // pay for a transaction cannot sign one either, and the whole purpose
+        // here is to prove the successor's key works before power rests on it.
+        TxKind::ProposeAuthority { next } => {
+            if st.authority() != Some(from) {
+                return Err(TxErr::NotAuthority);
+            }
+            if next.0 == [0u8; 32] {
+                return Err(TxErr::NoPendingAuthority);
+            }
+            // Naming yourself withdraws a standing proposal, so a proposal made
+            // in error can be taken back without waiting for it to be accepted.
+            if *next == from {
+                st.clear_authority_next();
+            } else {
+                st.set_authority_next(next);
+            }
+        }
+
+        TxKind::AcceptAuthority => {
+            // Only the named account, and only while the naming stands. A
+            // proposal replaced by a later one is gone, not queued.
+            if st.authority_next() != Some(from) {
+                return Err(TxErr::NoPendingAuthority);
+            }
+            st.set_authority(&from);
+            st.clear_authority_next();
+        }
 
         TxKind::PostTarget(t) => {
             if st.authority() != Some(from) {

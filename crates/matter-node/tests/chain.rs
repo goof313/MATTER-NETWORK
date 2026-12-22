@@ -764,3 +764,85 @@ fn a_task_without_a_scored_set_is_refused() {
     assert_eq!(mine(&mut kv, &miner, vec![tx_paid(&auth, 1, TxKind::PostTask(Box::new(good)))]), Ok(()));
     assert!(State::new(&mut kv).task(1).is_some(), "the task should be open");
 }
+
+// ------------------------------------------------------- handing on authority
+
+/// The whole point of the two-step handover: a wrong address cannot brick it.
+///
+/// A one-step rotation would have the same failure as no rotation at all — one
+/// mistyped address and nobody can ever post a task again. Here the successor
+/// has to sign, so an address nobody holds simply never accepts.
+#[test]
+fn a_proposed_authority_has_no_power_until_it_accepts() {
+    let mut kv = chain();
+    let miner = key("miner").address();
+    let auth = key("authority");
+    let next = key("successor");
+    {
+        let mut st = State::new(&mut kv);
+        st.credit(&auth.address(), FUNDED);
+        st.credit(&next.address(), FUNDED);
+    }
+
+    let p = tx_paid(&auth, 0, TxKind::ProposeAuthority { next: next.address() });
+    mine(&mut kv, &miner, vec![p]).expect("the authority may name a successor");
+    assert_eq!(State::new(&mut kv).authority(), Some(auth.address()), "naming is not handing over");
+    assert_eq!(State::new(&mut kv).authority_next(), Some(next.address()));
+
+    // Named, but it has not accepted: still cannot post.
+    let t = task_for(0, next.address(), &[1, 2, 3]);
+    let early = tx_paid(&next, 0, TxKind::PostTask(Box::new(t.clone())));
+    assert_eq!(mine(&mut kv, &miner, vec![early]), Err(ChainErr::Tx(TxErr::NotAuthority)));
+
+    // Accepting is what moves it, and it must come from the named account.
+    let imposter = key("authority2");
+    {
+        let mut st = State::new(&mut kv);
+        st.credit(&imposter.address(), FUNDED);
+    }
+    let stolen = tx_paid(&imposter, 0, TxKind::AcceptAuthority);
+    assert_eq!(mine(&mut kv, &miner, vec![stolen]), Err(ChainErr::Tx(TxErr::NoPendingAuthority)));
+
+    let a = tx_paid(&next, 0, TxKind::AcceptAuthority);
+    mine(&mut kv, &miner, vec![a]).expect("the named successor may accept");
+    assert_eq!(State::new(&mut kv).authority(), Some(next.address()));
+    assert_eq!(State::new(&mut kv).authority_next(), None, "the proposal is spent, not standing");
+
+    // The successor can now post, and the old authority cannot.
+    let now = tx_paid(&next, 1, TxKind::PostTask(Box::new(t.clone())));
+    mine(&mut kv, &miner, vec![now]).expect("the new authority may post a task");
+    let old = tx_paid(&auth, 1, TxKind::PostTask(Box::new(task_for(1, auth.address(), &[1, 2, 3]))));
+    assert_eq!(mine(&mut kv, &miner, vec![old]), Err(ChainErr::Tx(TxErr::NotAuthority)));
+}
+
+/// A proposal made in error can be taken back, and nobody else can propose.
+#[test]
+fn only_the_authority_proposes_and_it_can_withdraw() {
+    let mut kv = chain();
+    let miner = key("miner").address();
+    let auth = key("authority");
+    let next = key("successor");
+    let imposter = key("authority2");
+    {
+        let mut st = State::new(&mut kv);
+        for k in [&auth, &next, &imposter] {
+            st.credit(&k.address(), FUNDED);
+        }
+    }
+
+    let stolen = tx_paid(&imposter, 0, TxKind::ProposeAuthority { next: imposter.address() });
+    assert_eq!(mine(&mut kv, &miner, vec![stolen]), Err(ChainErr::Tx(TxErr::NotAuthority)));
+    assert_eq!(State::new(&mut kv).authority_next(), None);
+
+    let p = tx_paid(&auth, 0, TxKind::ProposeAuthority { next: next.address() });
+    mine(&mut kv, &miner, vec![p]).expect("propose");
+    // Naming yourself withdraws it.
+    let undo = tx_paid(&auth, 1, TxKind::ProposeAuthority { next: auth.address() });
+    mine(&mut kv, &miner, vec![undo]).expect("withdraw");
+    assert_eq!(State::new(&mut kv).authority_next(), None, "the proposal was withdrawn");
+
+    // And the withdrawn successor cannot accept.
+    let late = tx_paid(&next, 0, TxKind::AcceptAuthority);
+    assert_eq!(mine(&mut kv, &miner, vec![late]), Err(ChainErr::Tx(TxErr::NoPendingAuthority)));
+    assert_eq!(State::new(&mut kv).authority(), Some(auth.address()), "the authority never moved");
+}

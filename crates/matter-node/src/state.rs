@@ -66,6 +66,21 @@ impl<K: Kv> State<'_, K> {
         self.kv.put(Table::Meta, b"authority", &a.0);
     }
 
+    /// The account a standing proposal names as the next authority, if any. It
+    /// has no power until it accepts: until then this is a name on the chain and
+    /// nothing more.
+    pub fn authority_next(&self) -> Option<Address> {
+        self.kv.get(Table::Meta, b"authority_next").and_then(|v| v.try_into().ok()).map(Address)
+    }
+
+    pub fn set_authority_next(&mut self, a: &Address) {
+        self.kv.put(Table::Meta, b"authority_next", &a.0);
+    }
+
+    pub fn clear_authority_next(&mut self) {
+        self.kv.del(Table::Meta, b"authority_next");
+    }
+
     // ---------------- accounts
 
     pub fn account(&self, a: &Address) -> Account {

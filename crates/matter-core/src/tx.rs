@@ -40,6 +40,26 @@ pub enum TxKind {
         epoch: u64,
         values: Vec<i32>,
     },
+    /// Name the account that may take over as task authority. Only the current
+    /// authority may do this, and it does not take effect until that account
+    /// accepts with `AcceptAuthority`.
+    ///
+    /// Two steps, not one, and the reason is the failure this whole pair exists
+    /// to prevent. The authority was set at genesis and could never be changed,
+    /// so losing that key meant no task could ever be posted again. A one-step
+    /// handover would reintroduce exactly that: one mistyped address and the
+    /// authority lands on an account nobody holds, permanently. Requiring the
+    /// successor to sign makes a wrong address harmless — nobody can accept it,
+    /// the current authority keeps working, and it can be proposed again.
+    ///
+    /// Naming the current authority cancels a pending proposal.
+    ProposeAuthority {
+        next: Address,
+    },
+    /// Take over as task authority. Valid only from the account a standing
+    /// `ProposeAuthority` named, which is how the handover proves the successor's
+    /// key exists and can sign.
+    AcceptAuthority,
 }
 
 impl TxKind {
@@ -51,6 +71,8 @@ impl TxKind {
             TxKind::SubmitNano(_) => 3,
             TxKind::Challenge { .. } => 4,
             TxKind::RevealHoldout { .. } => 5,
+            TxKind::ProposeAuthority { .. } => 7,
+            TxKind::AcceptAuthority => 8,
         }
     }
 }
@@ -83,6 +105,10 @@ impl Canonical for TxBody {
             TxKind::RevealHoldout { epoch, values } => {
                 e.u64(*epoch).i32s(values);
             }
+            TxKind::ProposeAuthority { next } => {
+                e.fixed(&next.0);
+            }
+            TxKind::AcceptAuthority => {}
         }
     }
 }
@@ -172,6 +198,8 @@ impl Tx {
             3 => TxKind::SubmitNano(Box::new(Finding::decode_from(&mut d)?)),
             4 => TxKind::Challenge { finding_id: d.hash32()?, stake: d.u64()? },
             5 => TxKind::RevealHoldout { epoch: d.u64()?, values: d.i32s()? },
+            7 => TxKind::ProposeAuthority { next: Address(d.hash32()?) },
+            8 => TxKind::AcceptAuthority,
             _ => return Err(DecErr::Bad),
         };
         let sig = Signature { scheme: d.u8()?, bytes: d.bytes()? };
