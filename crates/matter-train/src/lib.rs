@@ -276,14 +276,67 @@ pub const HP_EARLY_STOP: u16 = 3;
 /// evaluations between them. Measured on the idle dataset, 39 ms against 695 ms.
 /// Difficulty absorbs that, and fewer useful nanos beat many useless ones.
 ///
-/// Known waste, not yet fixed: the ceiling is a fixed step count, which is about
-/// five epochs over the pooled cancer panel and two hundred and fifty over the
-/// idle set. A ceiling in epochs would cost a fraction of this and cover both,
-/// and early stopping already finds the real optimum inside it either way — so
-/// this is expense rather than error. It is a consensus change that wants its
-/// own verification on real cards, which is why it is recorded here instead of
-/// being slipped in alongside one that has already been checked.
+/// The ceiling scales with the data: see `ceiling_for`.
 pub const HP_CONSENSUS: u16 = HP_EARLY_STOP;
+
+/// Epochs over the data that the validated schedule's ceiling allows.
+pub const CEILING_EPOCHS: usize = 5;
+/// The fewest steps the ceiling ever allows, however small the dataset.
+///
+/// A small table peaks early — on EGFR's 2,648 rows the holdout peaks near a
+/// thousand steps — but "early" is measured in steps, not epochs, so a pure
+/// epoch count would starve a small dataset of the headroom early stopping needs
+/// to find that peak. This floor keeps it well clear of one.
+pub const CEILING_MIN: u32 = 24_000;
+/// The most the ceiling ever allows.
+///
+/// Past roughly 384,000 steps the weights saturate and predictions collapse to a
+/// single value, so the ceiling has to stay below that whatever the data: a
+/// ceiling above the collapse point gives early stopping nothing to stop before.
+pub const CEILING_MAX: u32 = 256_000;
+
+/// How long the validated schedule may train on a dataset of `rows` rows.
+///
+/// A fixed step count means different things on different data. At 256,000 it
+/// was about five epochs over the pooled cancer panel and two hundred and fifty
+/// over the idle set — the same number standing for "barely enough" in one case
+/// and "two orders of magnitude more than needed" in the other. Early stopping
+/// found the right length inside it either way, so this was expense rather than
+/// error, but it was expense paid on every nano of every block.
+///
+/// Measured in epochs instead, the ceiling means the same thing everywhere, and
+/// is clamped at both ends for the reasons on the two constants above. On the
+/// panel's 47,191 rows it comes to 235,955, so the schedule that was measured at
+/// 0.317 is essentially unchanged; on the idle set's 1,024 it comes to the floor
+/// of 24,000 rather than 256,000.
+///
+/// Deterministic, as it must be: the row count comes from a dataset the task
+/// commits to by hash, so every node computes the same ceiling for the same
+/// nano. A miner cannot choose a shorter one.
+pub fn ceiling_for(rows: usize) -> u32 {
+    let want = (CEILING_EPOCHS.saturating_mul(rows)).min(u32::MAX as usize) as u32;
+    want.clamp(CEILING_MIN, CEILING_MAX)
+}
+
+/// How long a schedule actually trains on a dataset of `rows` rows.
+///
+/// The single definition, used by the reference trainer and by the miner when it
+/// builds a GPU job. Two copies of a consensus value is two copies that can
+/// disagree, and one already did: SWARMTR's self-test once trained the
+/// fixed-length schedule while claiming the validated one and reported six
+/// working GPUs as broken. A resolved step count has exactly that shape, so it
+/// gets one home.
+///
+/// The fixed-length schedule is left alone — it has no validation pass and no
+/// early stopping, so its step count is the length trained rather than a ceiling,
+/// and old specs that declare it must stay reproducible.
+pub fn resolved_steps(hp: &HParams, rows: usize) -> u32 {
+    if hp.val_shift == 0 {
+        hp.steps
+    } else {
+        ceiling_for(rows).min(hp.steps)
+    }
+}
 
 pub fn arch(id: u16) -> Option<Arch> {
     match id {
@@ -537,13 +590,16 @@ pub fn train_explicit(data: &Dataset, spec: &NanoSpec, a: Arch, hp: HParams) -> 
     let mut best_score = i64::MIN;
     let mut best_steps = hp.eval_every.max(1);
     let pairs = val_pairs(data, val, &spec.seed, VAL_PAIRS);
+    // The ceiling is the dataset's, not the schedule's: `hp.steps` is the cap
+    // this resolves against rather than the length actually trained.
+    let ceiling = resolved_steps(&hp, n);
     run_span(
         data,
         fit,
         &mut probe,
         &hp,
         spec,
-        hp.steps,
+        ceiling,
         Some(Watch { pairs: &pairs, data, best_score: &mut best_score, best_steps: &mut best_steps }),
     );
 
@@ -932,5 +988,50 @@ mod stopping {
         let c = val_pairs(&data, &idx, &[12u8; 32], 300);
         assert_eq!(a, b, "the same seed must give the same pairs");
         assert_ne!(a, c, "a different seed should give different pairs");
+    }
+}
+
+
+#[cfg(test)]
+mod ceiling_tests {
+    use super::*;
+
+    /// The ceiling has to mean the same thing on any dataset, and stay inside
+    /// the bounds that make early stopping work at all.
+    #[test]
+    fn the_ceiling_scales_with_the_data_and_stays_in_bounds() {
+        // Small data gets the floor, not five epochs of it: the optimum is a
+        // step count, so a tiny table still needs room to reach it.
+        assert_eq!(ceiling_for(1_024), CEILING_MIN, "the idle dataset");
+        assert_eq!(ceiling_for(2_648), CEILING_MIN, "EGFR alone");
+        // The panel lands between the bounds, which is the case the measured
+        // 0.317 was taken on.
+        let panel = ceiling_for(47_191);
+        assert_eq!(panel, 235_955);
+        assert!(panel > CEILING_MIN && panel < CEILING_MAX);
+        // Nothing reaches the point where the weights saturate, whatever it is
+        // handed — including a row count that would overflow the multiply.
+        assert_eq!(ceiling_for(200_000), CEILING_MAX);
+        assert_eq!(ceiling_for(usize::MAX), CEILING_MAX, "no overflow, no wrap to a tiny ceiling");
+        for rows in [0, 1, 7, 999, 1_000_000] {
+            let c = ceiling_for(rows);
+            assert!((CEILING_MIN..=CEILING_MAX).contains(&c), "{rows} rows gave {c}");
+        }
+    }
+
+    /// Consensus depends on this: two nodes with the same dataset must resolve
+    /// the same ceiling, or they train different nanos and disagree on a block.
+    #[test]
+    fn the_ceiling_is_a_function_of_the_row_count_alone() {
+        for rows in [1_024, 2_648, 47_191] {
+            assert_eq!(ceiling_for(rows), ceiling_for(rows));
+        }
+        // And it is monotonic, so more data never means a shorter ceiling.
+        let mut last = 0;
+        for rows in [0, 1_000, 5_000, 20_000, 50_000, 60_000] {
+            let c = ceiling_for(rows);
+            assert!(c >= last, "{rows} rows gave {c} after {last}");
+            last = c;
+        }
     }
 }

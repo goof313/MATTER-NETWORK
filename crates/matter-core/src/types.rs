@@ -223,7 +223,7 @@ impl Task {
 ///    sub-quantum positive gradients while applying negative ones in full. The
 ///    whole weight matrix ratcheted one way and the model collapsed onto
 ///    counting set bits in its input.
-pub const TRAINER_CODE_VERSION: u32 = 2;
+pub const TRAINER_CODE_VERSION: u32 = 3;
 
 /// A nano is defined by its seed, not its weights: 72 bytes that anyone can
 /// re-run to recover the model bit for bit.

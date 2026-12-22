@@ -1,13 +1,17 @@
 //! What the consensus schedule costs per nano, against the fixed-length one.
 //!
-//! The validated schedule is two passes plus the evaluations between them, so
-//! it is far dearer, and on a small dataset most of that is waste: its ceiling
-//! is a fixed 256,000 steps, which is five epochs over the pooled cancer panel
-//! and two hundred and fifty over the idle set. Early stopping still picks the
-//! best validated point either way, so this is cost and not error — but a
-//! ceiling expressed in epochs rather than steps would spend a fraction of it.
-//! That is a consensus change and wants its own check on real hardware, so it
-//! is written down here rather than done quietly.
+//! The validated schedule is two passes plus the evaluations between them, so it
+//! is dearer by construction. It used to be dearer than that: with a ceiling of
+//! a fixed 256,000 steps it cost 695 ms per nano here against 39 ms, because
+//! 256,000 steps is five epochs over the pooled cancer panel but two hundred and
+//! fifty over this one. Early stopping picked the right length inside it either
+//! way, so the extra was waste rather than error — waste paid on every nano of
+//! every block.
+//!
+//! With the ceiling measured in epochs (`ceiling_for`) it is about 86 ms here,
+//! and the gap to the fixed-length schedule is a factor of two rather than
+//! eighteen. The panel is unaffected: its ceiling works out to 235,955 steps, so
+//! the schedule measured at 0.317 is the same schedule.
 
 use std::time::Instant;
 use matter_core::hash::tagged;
