@@ -100,10 +100,55 @@ impl<K: Kv> State<'_, K> {
         self.kv.put(Table::Accounts, &a.0, &v);
     }
 
-    pub fn credit(&mut self, a: &Address, amount: u64) {
+    /// Add to an account, and say why.
+    ///
+    /// Every increase in every balance goes through here — block rewards, task
+    /// payouts, transfers in, settled challenges — so recording history here
+    /// means no source of money can be left out of it. The reason is an
+    /// argument rather than something inferred, which makes it a compile error
+    /// to add a new way of paying an account and forget to account for it.
+    pub fn credit(&mut self, a: &Address, amount: u64, at: u64, why: Reason) {
         let mut acc = self.account(a);
         acc.balance = acc.balance.saturating_add(amount);
         self.set_account(a, acc);
+        self.note(a, at, why, amount);
+    }
+
+    /// Record one line of an account's history.
+    ///
+    /// Keyed by address, then height, then a sequence number, so a scan by
+    /// address reads back in the order things happened and two movements in one
+    /// block cannot overwrite each other.
+    pub fn note(&mut self, a: &Address, at: u64, why: Reason, amount: u64) {
+        let seq = self.kv.get(Table::Meta, b"history_seq").and_then(|v| v.try_into().ok()).map(u64::from_be_bytes).unwrap_or(0);
+        self.kv.put(Table::Meta, b"history_seq", &be(seq + 1));
+        let mut key = a.0.to_vec();
+        key.extend_from_slice(&be(at));
+        key.extend_from_slice(&be(seq));
+        let mut v = vec![why.tag()];
+        v.extend_from_slice(&be(amount));
+        v.extend_from_slice(&why.other().0);
+        self.kv.put(Table::History, &key, &v);
+    }
+
+    /// An account's history, oldest first. `limit` caps how much is returned.
+    pub fn history(&self, a: &Address, limit: usize) -> Vec<Movement> {
+        self.kv
+            .scan(Table::History, &a.0)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                if k.len() != 48 || v.len() != 41 {
+                    return None;
+                }
+                Some(Movement {
+                    height: u64::from_be_bytes(k[32..40].try_into().ok()?),
+                    kind: v[0],
+                    amount: u64::from_be_bytes(v[1..9].try_into().ok()?),
+                    other: Address(v[9..41].try_into().ok()?),
+                })
+            })
+            .take(limit)
+            .collect()
     }
 
     // ---------------- blocks
@@ -400,4 +445,73 @@ fn decode_undo(raw: &[u8]) -> Option<Vec<UndoEntry>> {
         out.push((t, k, v));
     }
     Some(out)
+}
+
+
+/// Why an account's balance moved. Carried into `credit` so that history is
+/// recorded from what the chain knows at the time, not guessed afterwards.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reason {
+    /// Found a block: the miner's share plus that block's fees.
+    BlockReward,
+    /// Paid from a task's reward pool for a ranked finding.
+    TaskPayout,
+    /// Received a transfer from another account.
+    TransferIn(Address),
+    /// Sent a transfer, including the fee paid to send it.
+    TransferOut(Address),
+    /// The fee and any stake a transaction cost, where nothing else covers it.
+    Spent,
+    /// A challenge settled in this account's favour.
+    ChallengeWon,
+    /// A challenge settled against it, or a payout clawed back.
+    ChallengeLost,
+    /// The genesis faucet, which is zero outside a test chain.
+    Genesis,
+}
+
+impl Reason {
+    pub fn tag(&self) -> u8 {
+        match self {
+            Reason::BlockReward => 1,
+            Reason::TaskPayout => 2,
+            Reason::TransferIn(_) => 3,
+            Reason::TransferOut(_) => 4,
+            Reason::Spent => 5,
+            Reason::ChallengeWon => 6,
+            Reason::ChallengeLost => 7,
+            Reason::Genesis => 8,
+        }
+    }
+
+    /// The other side of the movement, where there is one.
+    pub fn other(&self) -> Address {
+        match self {
+            Reason::TransferIn(a) | Reason::TransferOut(a) => *a,
+            _ => Address([0u8; 32]),
+        }
+    }
+
+    pub fn name(tag: u8) -> &'static str {
+        match tag {
+            1 => "block reward",
+            2 => "task payout",
+            3 => "received",
+            4 => "sent",
+            5 => "spent",
+            6 => "challenge won",
+            7 => "challenge lost",
+            8 => "genesis",
+            _ => "unknown",
+        }
+    }
+}
+
+/// One line of an account's history.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Movement {
+    pub height: u64,
+    pub kind: u8,
+    pub amount: u64,
+    pub other: Address,
 }

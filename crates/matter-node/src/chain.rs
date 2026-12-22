@@ -18,7 +18,7 @@ use matter_core::types::{BookPage, Finding, Holdout, Label, NanoSpec, RULE_SPEAR
 use matter_core::{block, target_from_difficulty, BlockHeader, Tx, TxKind};
 
 use crate::kv::Kv;
-use crate::state::{Account, State};
+use crate::state::{Account, Reason, State};
 
 /// Blocks averaged by the retarget rule.
 const LWMA_WINDOW: u64 = block::LWMA_WINDOW as u64;
@@ -223,7 +223,7 @@ pub fn apply_block<K: Kv>(
     // Emission: the lottery share to the miner, the rest to the epoch's pool.
     let emission = params::block_emission(h.height);
     let (to_miner, to_pool) = params::split(emission);
-    st.credit(&h.miner, to_miner.saturating_add(fees));
+    st.credit(&h.miner, to_miner.saturating_add(fees), h.height, Reason::BlockReward);
     st.add_pool(h.epoch, to_pool);
 
     // The miner's swarm joins the epoch's record.
@@ -272,9 +272,20 @@ pub(crate) fn apply_tx<K: Kv>(st: &mut State<K>, tx: &Tx, h: &BlockHeader) -> Re
         return Err(TxErr::InsufficientFunds { need, have: acc.balance });
     }
     st.set_account(&from, Account { balance: acc.balance - need, nonce: acc.nonce + 1 });
+    // The spending side, recorded here because `credit` only sees money arrive.
+    // A transfer names who it went to; everything else is just what it cost.
+    st.note(
+        &from,
+        h.height,
+        match &tx.body.kind {
+            TxKind::Transfer { to, .. } => Reason::TransferOut(*to),
+            _ => Reason::Spent,
+        },
+        need,
+    );
 
     match &tx.body.kind {
-        TxKind::Transfer { to, amount } => st.credit(to, *amount),
+        TxKind::Transfer { to, amount } => st.credit(to, *amount, h.height, Reason::TransferIn(from)),
 
         // Handing the authority on. The proposal costs the current authority a
         // fee and changes nothing by itself; the acceptance is what moves it.
@@ -433,7 +444,7 @@ pub fn close_epoch<K: Kv>(st: &mut State<K>, epoch: u64, height: u64) {
             continue;
         }
         let Some(f) = findings.iter().find(|f| f.id() == s.finding_id) else { continue };
-        st.credit(&f.miner, pay[i]);
+        st.credit(&f.miner, pay[i], height, Reason::TaskPayout);
         st.set_payout(&s.finding_id, pay[i]);
         st.put_page(&BookPage {
             task_id: task.id(),
@@ -457,25 +468,26 @@ pub struct Verdict {
 
 /// Settle challenges whose delay has elapsed. The caller supplies the re-run
 /// results; the chain only does the arithmetic.
-pub fn settle_with<K: Kv>(st: &mut State<K>, verdicts: &[Verdict]) {
+pub fn settle_with<K: Kv>(st: &mut State<K>, verdicts: &[Verdict], height: u64) {
     for v in verdicts {
         let Some((challenger, stake, _)) = st.challenge(&v.finding_id) else { continue };
         let paid = st.payout(&v.finding_id);
         if v.reproduces {
             // The finding stands: the challenger's stake goes to its miner.
             if let Some(f) = st.finding_by_id(&v.finding_id) {
-                st.credit(&f.miner, stake);
+                st.credit(&f.miner, stake, height, Reason::ChallengeWon);
             }
         } else {
             // It does not reproduce: struck from the book, payout clawed back,
             // and the challenger takes the stake back along with it.
             st.strike_page(&v.finding_id);
             st.set_payout(&v.finding_id, 0);
-            st.credit(&challenger, stake.saturating_add(paid));
+            st.credit(&challenger, stake.saturating_add(paid), height, Reason::ChallengeWon);
             if let Some(f) = st.finding_by_id(&v.finding_id) {
                 let mut acc = st.account(&f.miner);
                 acc.balance = acc.balance.saturating_sub(paid);
                 st.set_account(&f.miner, acc);
+                st.note(&f.miner, height, Reason::ChallengeLost, paid);
             }
         }
         st.clear_challenge(&v.finding_id);
@@ -533,7 +545,7 @@ pub fn genesis_header(authority: &Address) -> BlockHeader {
 pub fn genesis<K: Kv>(st: &mut State<K>, authority: &Address) -> Hash32 {
     st.set_authority(authority);
     if params::GENESIS_FAUCET > 0 {
-        st.credit(authority, params::GENESIS_FAUCET);
+        st.credit(authority, params::GENESIS_FAUCET, 0, Reason::Genesis);
     }
     let h = genesis_header(authority);
     let id = h.id();

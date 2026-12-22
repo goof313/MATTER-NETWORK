@@ -354,7 +354,7 @@ impl<K: Kv> NodeChain<K> {
             let mut st = State::new(&mut ov);
             let r = apply_block(&mut st, b, recomputed, clock);
             if r.is_ok() {
-                settle_with(&mut st, &verdicts);
+                settle_with(&mut st, &verdicts, b.header.height);
                 st.put_body(&b.id(), &b.encode());
                 (r, Some(ov.into_writes()))
             } else {

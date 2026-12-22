@@ -19,7 +19,7 @@ use matter_core::keys::{Address, SecretKey};
 use matter_core::types::{BookPage, Finding, Holdout, Label, NanoCaps, NanoSpec, Task, RULE_SPEARMAN_TOPK};
 use matter_core::{params, target_from_difficulty, Block, BlockHeader, TargetClass};
 use matter_node::chain::required_difficulty;
-use matter_node::{genesis, Datasets, MemKv, NodeChain, State};
+use matter_node::{genesis, Datasets, MemKv, NodeChain, Reason, State};
 use matter_train::{train, Dataset, ARCH_FP1024_H16, HP_CONSENSUS};
 
 const NOW: u64 = 1_767_225_600;
@@ -92,7 +92,7 @@ fn node_with(finding: &Finding, paid: u64) -> (NodeChain<MemKv>, Task) {
             label: Label::Raw,
             accepted_block: 1,
         });
-        st.credit(&finding.miner, paid);
+        st.credit(&finding.miner, paid, 0, Reason::Genesis);
     }
     let dir = std::env::temp_dir().join(format!("msettle-{}-{}", std::process::id(), finding.id()[0]));
     let mut ds = Datasets::new(dir, matter_train::synth::BITS);
@@ -179,7 +179,7 @@ const PAID: u64 = 1_000_000;
 /// send it — a stake is not a fee, and both come out of the same pocket.
 fn challenge_and_run(chain: &mut NodeChain<MemKv>, f: &Finding, challenger: &SecretKey) -> (u64, u64) {
     let miner = key("blockminer").address();
-    chain.state().credit(&challenger.address(), PAID + 10_000_000);
+    chain.state().credit(&challenger.address(), PAID + 10_000_000, 0, Reason::Genesis);
     let before = chain.state().account(&challenger.address()).balance;
 
     let c = tx_paid(challenger, 0, matter_core::TxKind::Challenge { finding_id: f.id(), stake: PAID });
@@ -261,7 +261,7 @@ fn a_node_without_the_data_refuses_the_block_rather_than_forking() {
     let (mut chain, task) = node_with(&f, PAID);
     let challenger = key("challenger");
     let miner = key("blockminer").address();
-    chain.state().credit(&challenger.address(), PAID + 10_000_000);
+    chain.state().credit(&challenger.address(), PAID + 10_000_000, 0, Reason::Genesis);
 
     let c = tx_paid(&challenger, 0, matter_core::TxKind::Challenge { finding_id: f.id(), stake: PAID });
     mine(&mut chain, &miner, vec![c]).expect("the challenge is accepted");

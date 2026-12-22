@@ -57,9 +57,11 @@ pub enum Table {
     /// make a long chain of easy blocks. Work can only be accumulated by doing
     /// it.
     Work = 16,
+    /// Address ‖ height ‖ sequence → one line of that account's history.
+    History = 17,
 }
 
-pub const TABLES: [Table; 17] = [
+pub const TABLES: [Table; 18] = [
     Table::Meta,
     Table::Accounts,
     Table::Headers,
@@ -77,6 +79,7 @@ pub const TABLES: [Table; 17] = [
     Table::Bodies,
     Table::Undo,
     Table::Work,
+    Table::History,
 ];
 
 impl Table {
@@ -99,6 +102,7 @@ impl Table {
             Table::Bodies => "bodies",
             Table::Undo => "undo",
             Table::Work => "work",
+            Table::History => "history",
         }
     }
 }

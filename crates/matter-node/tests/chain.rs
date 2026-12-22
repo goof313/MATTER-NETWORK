@@ -9,7 +9,7 @@ use matter_core::params;
 use matter_core::types::*;
 use matter_core::{target_from_difficulty, BlockHeader, Tx, TxBody, TxKind};
 use matter_node::chain::{required_difficulty, settle_with, Block, ChainErr, TxErr, Verdict};
-use matter_node::{genesis, Datasets, Kv, MemKv, NodeChain, State};
+use matter_node::{genesis, Datasets, Kv, MemKv, NodeChain, Reason, State};
 
 const NOW: u64 = 1_767_225_600;
 
@@ -326,7 +326,7 @@ fn only_the_authority_may_post_a_task_and_only_a_safe_one() {
     // Fund the imposter so the failure is about authority, not money.
     {
         let mut st = State::new(&mut kv);
-        st.credit(&imposter.address(), FUNDED);
+        st.credit(&imposter.address(), FUNDED, 0, Reason::Genesis);
     }
     assert_eq!(mine(&mut kv, &miner, vec![bad]), Err(ChainErr::Tx(TxErr::NotAuthority)));
 
@@ -394,8 +394,8 @@ fn a_nano_is_claimed_by_its_seed_so_nothing_can_be_stolen() {
     let bob = key("bob");
     {
         let mut st = State::new(&mut kv);
-        st.credit(&alice.address(), FUNDED);
-        st.credit(&bob.address(), FUNDED);
+        st.credit(&alice.address(), FUNDED, 0, Reason::Genesis);
+        st.credit(&bob.address(), FUNDED, 0, Reason::Genesis);
     }
     let f = finding_for(&task, "n0", alice.address(), truth.clone());
     assert_eq!(mine(&mut kv, &miner, vec![tx_paid(&alice, 0, TxKind::SubmitNano(Box::new(f.clone())))]), Ok(()));
@@ -463,7 +463,7 @@ fn run_epoch(submit_good: bool) -> (MemKv, Task, Vec<Address>) {
     {
         let mut st = State::new(&mut kv);
         for m in &miners {
-            st.credit(&m.address(), FUNDED);
+            st.credit(&m.address(), FUNDED, 0, Reason::Genesis);
         }
     }
     for (i, m) in miners.iter().enumerate() {
@@ -514,7 +514,7 @@ fn without_the_answers_the_pool_rolls_over_rather_than_paying_out_on_faith() {
     let m = key("m0");
     {
         let mut st = State::new(&mut kv);
-        st.credit(&m.address(), FUNDED);
+        st.credit(&m.address(), FUNDED, 0, Reason::Genesis);
     }
     let f = finding_for(&task, "nano", m.address(), truth.clone());
     mine(&mut kv, &miner, vec![tx_paid(&m, 0, TxKind::SubmitNano(Box::new(f)))]).unwrap();
@@ -555,7 +555,7 @@ fn challenges_are_settled_by_the_rerun_and_nothing_else() {
         let mut st = State::new(&mut kv);
         // The stake, twice over, plus room for the fees on the four challenge
         // transactions this test sends. A stake is not a fee: both are paid.
-        st.credit(&challenger.address(), paid * 2 + FUNDED);
+        st.credit(&challenger.address(), paid * 2 + FUNDED, 0, Reason::Genesis);
     }
     let miner = key("miner").address();
 
@@ -579,7 +579,7 @@ fn challenges_are_settled_by_the_rerun_and_nothing_else() {
     };
     {
         let mut st = State::new(&mut kv);
-        settle_with(&mut st, &[Verdict { finding_id: page.finding_id, reproduces: true }]);
+        settle_with(&mut st, &[Verdict { finding_id: page.finding_id, reproduces: true }], 0);
     }
     let after: Vec<u64> = {
         let st = State::new(&mut kv);
@@ -605,7 +605,7 @@ fn a_finding_that_does_not_reproduce_is_struck_and_clawed_back() {
     {
         let mut st = State::new(&mut kv);
         // The stake, plus the fee to send the challenge at all.
-        st.credit(&challenger.address(), paid + FUNDED);
+        st.credit(&challenger.address(), paid + FUNDED, 0, Reason::Genesis);
     }
     let miner = key("miner").address();
     let before_challenger = State::new(&mut kv).account(&challenger.address()).balance;
@@ -614,7 +614,7 @@ fn a_finding_that_does_not_reproduce_is_struck_and_clawed_back() {
     mine(&mut kv, &miner, vec![c]).unwrap();
     {
         let mut st = State::new(&mut kv);
-        settle_with(&mut st, &[Verdict { finding_id: page.finding_id, reproduces: false }]);
+        settle_with(&mut st, &[Verdict { finding_id: page.finding_id, reproduces: false }], 0);
     }
     let st = State::new(&mut kv);
     assert!(st.page(&page.finding_id).is_none(), "a finding that does not reproduce leaves the book");
@@ -661,7 +661,7 @@ fn a_transaction_must_pay_for_the_space_it_takes() {
     let miner = key("miner").address();
     {
         let mut st = State::new(&mut kv);
-        st.credit(&auth.address(), FUNDED * 10);
+        st.credit(&auth.address(), FUNDED * 10, 0, Reason::Genesis);
     }
 
     // Free is refused.
@@ -716,7 +716,7 @@ fn the_default_fee_is_one_a_block_will_actually_accept() {
     let mut kv = chain();
     {
         let mut st = State::new(&mut kv);
-        st.credit(&auth.address(), FUNDED);
+        st.credit(&auth.address(), FUNDED, 0, Reason::Genesis);
     }
     let paid = tx(&auth, 0, needed, TxKind::Transfer { to: bob, amount: 1 });
     assert_eq!(
@@ -745,7 +745,7 @@ fn a_task_without_a_scored_set_is_refused() {
     {
         let mut st = State::new(&mut kv);
         st.set_authority(&auth.address());
-        st.credit(&auth.address(), FUNDED * 10);
+        st.credit(&auth.address(), FUNDED * 10, 0, Reason::Genesis);
     }
     let t = target();
     assert_eq!(mine(&mut kv, &miner, vec![tx_paid(&auth, 0, TxKind::PostTarget(Box::new(t.clone())))]), Ok(()));
@@ -792,8 +792,8 @@ fn a_proposed_authority_has_no_power_until_it_accepts() {
     let next = key("successor");
     {
         let mut st = State::new(&mut kv);
-        st.credit(&auth.address(), FUNDED);
-        st.credit(&next.address(), FUNDED);
+        st.credit(&auth.address(), FUNDED, 0, Reason::Genesis);
+        st.credit(&next.address(), FUNDED, 0, Reason::Genesis);
     }
 
     let p = tx_paid(&auth, 0, TxKind::ProposeAuthority { next: next.address() });
@@ -810,7 +810,7 @@ fn a_proposed_authority_has_no_power_until_it_accepts() {
     let imposter = key("authority2");
     {
         let mut st = State::new(&mut kv);
-        st.credit(&imposter.address(), FUNDED);
+        st.credit(&imposter.address(), FUNDED, 0, Reason::Genesis);
     }
     let stolen = tx_paid(&imposter, 0, TxKind::AcceptAuthority);
     assert_eq!(mine(&mut kv, &miner, vec![stolen]), Err(ChainErr::Tx(TxErr::NoPendingAuthority)));
@@ -838,7 +838,7 @@ fn only_the_authority_proposes_and_it_can_withdraw() {
     {
         let mut st = State::new(&mut kv);
         for k in [&auth, &next, &imposter] {
-            st.credit(&k.address(), FUNDED);
+            st.credit(&k.address(), FUNDED, 0, Reason::Genesis);
         }
     }
 
@@ -857,4 +857,54 @@ fn only_the_authority_proposes_and_it_can_withdraw() {
     let late = tx_paid(&next, 0, TxKind::AcceptAuthority);
     assert_eq!(mine(&mut kv, &miner, vec![late]), Err(ChainErr::Tx(TxErr::NoPendingAuthority)));
     assert_eq!(State::new(&mut kv).authority(), Some(auth.address()), "the authority never moved");
+}
+
+// ---------------------------------------------------------------- history
+
+/// A wallet needs to answer "where did this come from" and "did it arrive".
+///
+/// Recorded as the chain applies each movement rather than reconstructed from
+/// block bodies afterwards, so the reason is what the chain knew at the time.
+#[test]
+fn an_account_can_say_what_moved_and_why() {
+    let mut kv = chain();
+    let miner = key("miner");
+    let alice = key("alice");
+    let bob = key("bob");
+    {
+        let mut st = State::new(&mut kv);
+        st.credit(&alice.address(), FUNDED, 0, Reason::Genesis);
+    }
+    // Two blocks, so the miner is paid twice.
+    mine(&mut kv, &miner.address(), vec![]).unwrap();
+    mine(&mut kv, &miner.address(), vec![]).unwrap();
+
+    let send = tx_paid(&alice, 0, TxKind::Transfer { to: bob.address(), amount: 5_000 });
+    let fee = send.body.fee;
+    mine(&mut kv, &miner.address(), vec![send]).unwrap();
+
+    let st = State::new(&mut kv);
+
+    // The miner sees a reward for every block it found, and nothing else.
+    let m = st.history(&miner.address(), 100);
+    assert_eq!(m.len(), 3, "one line per block mined, got {m:?}");
+    assert!(m.iter().all(|x| Reason::name(x.kind) == "block reward"));
+    assert!(m.windows(2).all(|w| w[0].height <= w[1].height), "oldest first");
+
+    // Bob sees the money arrive, and who it came from.
+    let b = st.history(&bob.address(), 100);
+    assert_eq!(b.len(), 1);
+    assert_eq!(Reason::name(b[0].kind), "received");
+    assert_eq!(b[0].amount, 5_000);
+    assert_eq!(b[0].other, alice.address(), "a receipt records who paid it");
+
+    // Alice sees it leave, costing the amount plus the fee to send it.
+    let a = st.history(&alice.address(), 100);
+    let sent: Vec<_> = a.iter().filter(|x| Reason::name(x.kind) == "sent").collect();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].amount, 5_000 + fee, "what it actually cost her, fee included");
+    assert_eq!(sent[0].other, bob.address());
+
+    // Nobody else's movements appear under her address.
+    assert!(a.iter().all(|x| Reason::name(x.kind) != "block reward"));
 }

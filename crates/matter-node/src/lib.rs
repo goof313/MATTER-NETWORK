@@ -20,6 +20,6 @@ pub mod swarm;
 pub use chain::{apply_block, close_epoch, genesis, settle_with, Block, ChainErr, TxErr, Verdict};
 pub use kv::{apply_writes, Kv, MemKv, Overlay, Table};
 pub use net::{Datasets, MiningWork, NodeChain};
-pub use state::{Account, State};
+pub use state::{Account, Movement, Reason, State};
 pub use store::DiskKv;
 pub use swarm::{Assessment, Candidate, Swarm};

@@ -71,6 +71,7 @@ pub fn router(svc: Svc, best: Arc<Mutex<Option<Assessment>>>, datasets: Arc<Mute
         .route("/v1/book", get(book))
         .route("/v1/swarm", get(swarm))
         .route("/v1/account/{address}", get(account))
+        .route("/v1/history/{address}", get(history))
         .route("/v1/tx", post(submit_tx))
         .route("/v1/work", get(work))
         .route("/v1/submit", post(submit_block))
@@ -210,6 +211,38 @@ async fn swarm(State(api): State<Api>) -> ApiResult {
 }
 
 /// A wallet asking about itself.
+/// What has moved through an account, oldest first.
+///
+/// A wallet that can only show a balance cannot answer the question people
+/// actually ask of it — where did this come from, and did my payment arrive.
+/// Every movement is recorded as the chain applies it, so this reports what
+/// happened rather than reconstructing a guess from block bodies.
+async fn history(State(api): State<Api>, Path(address): Path<String>) -> ApiResult {
+    let addr = Address::parse(&address).map_err(|_| bad("not a matter1 address"))?;
+    api.svc
+        .with_chain(move |c| {
+            let rows: Vec<_> = c
+                .state()
+                .history(&addr, 500)
+                .into_iter()
+                .map(|m| {
+                    let other = if m.other.0 == [0u8; 32] { serde_json::Value::Null } else { m.other.to_string().into() };
+                    json!({
+                        "height": m.height,
+                        "kind": crate::Reason::name(m.kind),
+                        "amount_quanta": m.amount,
+                        "amount_matter": format!("{}.{:08}", m.amount / params::QUANTA_PER_MATTER, m.amount % params::QUANTA_PER_MATTER),
+                        "counterparty": other,
+                    })
+                })
+                .collect();
+            json!({ "address": address, "movements": rows })
+        })
+        .await
+        .map(Json)
+        .ok_or_else(gone)
+}
+
 async fn account(State(api): State<Api>, Path(address): Path<String>) -> ApiResult {
     let addr = Address::parse(&address).map_err(|_| bad("not a matter1 address"))?;
     api.svc
