@@ -78,6 +78,29 @@ impl Datasets {
 /// short run can be sent at once without the mempool holding anything forever.
 const MEMPOOL_NONCE_LOOKAHEAD: u64 = 16;
 
+/// How many transactions a node will hold for later.
+///
+/// Unbounded, this is free memory for anyone who can sign: transactions are
+/// gossiped to every peer and kept until they are mined, so a sender who never
+/// expects them to confirm can still make every node store them.
+pub const MEMPOOL_MAX: usize = 50_000;
+
+/// How many pending transactions one sender may have waiting.
+///
+/// The nonce lookahead deliberately lets a sender queue a short run at once, and
+/// without a cap that becomes the whole mempool: one funded account can crowd
+/// out every other sender on the network for the price of the fees.
+pub const MEMPOOL_PER_SENDER: usize = 32;
+
+/// How far back a reorganisation will go.
+///
+/// A bound is needed for two reasons. Walking back to genesis on every competing
+/// block is work a peer can ask for for free, and a node that would undo
+/// thousands of blocks on request can be made to throw away a day of history by
+/// a branch that is cheap to fake at low difficulty. Beyond this depth a node
+/// keeps what it has and waits for a human.
+pub const MAX_REORG_DEPTH: usize = 128;
+
 /// How far ahead of our clock a block may be timestamped is a consensus rule in
 /// `apply_block`; this is just the node's own clock.
 pub(crate) fn now() -> u64 {
@@ -185,9 +208,211 @@ impl<K: Kv> NodeChain<K> {
             }
         };
         if let Some(w) = writes {
+            // What each of those keys held beforehand, read before anything is
+            // overwritten. This is the only record of how to undo the block, and
+            // without it a competing branch could never be switched to.
+            let before: Vec<crate::state::UndoEntry> =
+                w.iter().map(|(t, k, _)| (*t, k.clone(), self.kv.get(*t, k))).collect();
+            let id = b.id();
             apply_writes(&mut self.kv, w);
+            let mut st = State::new(&mut self.kv);
+            st.put_undo(&id, &before);
+            // Cumulative work, so branches can be compared later without
+            // walking and re-deriving every difficulty on the way.
+            let parent_work = if b.header.height == 0 { 0 } else { st.work(&b.header.prev).unwrap_or(0) };
+            let w = parent_work.saturating_add(matter_core::block::work_from_target(&b.header.target));
+            st.set_work(&id, w);
         }
         result
+    }
+
+    /// Undo the tip, putting back what every key it changed held before.
+    ///
+    /// The mempool gets the block's transactions back: they were valid when they
+    /// were mined and are very likely still valid, and dropping them would make
+    /// a reorganisation quietly lose people's transfers.
+    fn rollback_tip(&mut self) -> Result<(), ChainErr> {
+        let (tip, height) = match State::new(&mut self.kv).tip() {
+            Some(t) => t,
+            None => return Err(ChainErr::CannotReorganize("there is no tip to roll back")),
+        };
+        if height == 0 {
+            return Err(ChainErr::CannotReorganize("genesis cannot be rolled back"));
+        }
+        let st = State::new(&mut self.kv);
+        let Some(undo) = st.undo(&tip) else {
+            // Without an undo record there is no way back, and guessing would
+            // corrupt the state silently. Better to refuse the reorganisation.
+            return Err(ChainErr::CannotReorganize("no undo record for the tip"));
+        };
+        let header = st.header_by_id(&tip).ok_or(ChainErr::CannotReorganize("the tip's header is missing"))?;
+        let body = st.body(&tip).and_then(|raw| Block::decode(&raw).ok());
+
+        for (t, k, v) in undo {
+            match v {
+                Some(val) => self.kv.put(t, &k, &val),
+                None => self.kv.del(t, &k),
+            }
+        }
+        let mut st = State::new(&mut self.kv);
+        st.drop_undo(&tip);
+        st.clear_height_index(height);
+        // The header and body stay: this block may well become canonical again
+        // if the other branch turns out to be shorter-lived.
+        st.put_header_only(&header);
+        st.set_tip(&header.prev, height.saturating_sub(1));
+
+        if let Some(b) = body {
+            for t in b.txs {
+                let id = t.id();
+                if self.mempool.len() < MEMPOOL_MAX {
+                    self.mempool.insert(id, t);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Walk back from two blocks until they meet.
+    ///
+    /// Returns the common ancestor and the branch from it up to `other`, in the
+    /// order the blocks must be applied.
+    fn path_to(&mut self, other: &Hash32) -> Option<(Hash32, Vec<Hash32>)> {
+        let st = State::new(&mut self.kv);
+        let (tip, _) = st.tip()?;
+
+        // Collect the current chain's ids by walking back from the tip, so an
+        // ancestor can be recognised when the other branch reaches it.
+        let mut ours = std::collections::HashSet::new();
+        let mut cur = tip;
+        for _ in 0..MAX_REORG_DEPTH {
+            ours.insert(cur);
+            match st.header_by_id(&cur) {
+                Some(h) if h.height > 0 => cur = h.prev,
+                _ => break,
+            }
+        }
+
+        let mut branch = Vec::new();
+        let mut cur = *other;
+        for _ in 0..MAX_REORG_DEPTH {
+            if ours.contains(&cur) {
+                branch.reverse();
+                return Some((cur, branch));
+            }
+            branch.push(cur);
+            match st.header_by_id(&cur) {
+                Some(h) if h.height > 0 => cur = h.prev,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Switch to a heavier branch.
+    ///
+    /// Rolls back to the common ancestor, then applies the new branch. Every
+    /// block is verified on the way, by re-training its nano exactly as a block
+    /// arriving at the tip would be: a branch is not trusted because it claims
+    /// more work, it is trusted because the work checks out.
+    ///
+    /// If any of it fails the original chain is put back. A half-applied
+    /// reorganisation would leave a node on a state no other node shares, which
+    /// is worse than refusing to switch at all.
+    fn reorganize(&mut self, to: &Hash32) -> Result<(), ChainErr> {
+        let old_tip = match State::new(&mut self.kv).tip() {
+            Some((t, _)) => t,
+            None => return Err(ChainErr::CannotReorganize("there is no tip to move from")),
+        };
+        let (ancestor, branch) = self
+            .path_to(to)
+            .ok_or(ChainErr::CannotReorganize("no common ancestor within the reorganisation limit"))?;
+        if branch.is_empty() {
+            return Ok(());
+        }
+
+        // Everything needed must be in hand before anything is undone.
+        let mut blocks = Vec::with_capacity(branch.len());
+        {
+            let st = State::new(&mut self.kv);
+            for id in &branch {
+                let raw = st.body(id).ok_or(ChainErr::CannotReorganize("a block on the other branch is missing its body"))?;
+                blocks.push(Block::decode(&raw).map_err(|_| ChainErr::CannotReorganize("a stored body does not decode"))?);
+            }
+        }
+
+        // Remember how to get home if the new branch does not apply.
+        let undone = {
+            let st = State::new(&mut self.kv);
+            let mut ids = Vec::new();
+            let mut cur = old_tip;
+            while cur != ancestor {
+                ids.push(cur);
+                match st.header_by_id(&cur) {
+                    Some(h) => cur = h.prev,
+                    None => return Err(ChainErr::CannotReorganize("a header on this chain is missing")),
+                }
+            }
+            ids
+        };
+        let mut restore = Vec::with_capacity(undone.len());
+        for id in &undone {
+            let st = State::new(&mut self.kv);
+            if let Some(raw) = st.body(id) {
+                if let Ok(b) = Block::decode(&raw) {
+                    restore.push(b);
+                }
+            }
+            self.rollback_tip()?;
+        }
+        restore.reverse();
+
+        let mut applied = 0usize;
+        let mut failure = None;
+        for b in &blocks {
+            let Some(data) = self.datasets.get(&b.header.nano.data_hash) else {
+                failure = Some(ChainErr::CannotReorganize("this node does not hold a dataset the other branch needs"));
+                break;
+            };
+            let w = match train(&data, &b.header.nano, b.header.nano.arch_id, b.header.nano.hparam_id) {
+                Ok(w) => w,
+                Err(_) => {
+                    failure = Some(ChainErr::CannotReorganize("a nano on the other branch does not train"));
+                    break;
+                }
+            };
+            match self.apply(b, &w.hash()) {
+                Ok(()) => applied += 1,
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if let Some(e) = failure {
+            // Put the chain back exactly as it was.
+            for _ in 0..applied {
+                self.rollback_tip()?;
+            }
+            for b in &restore {
+                let Some(data) = self.datasets.get(&b.header.nano.data_hash) else { break };
+                let Ok(w) = train(&data, &b.header.nano, b.header.nano.arch_id, b.header.nano.hparam_id) else {
+                    break;
+                };
+                let _ = self.apply(b, &w.hash());
+            }
+            return Err(e);
+        }
+
+        // Transactions that made it into the new branch are no longer pending,
+        // including ones handed back by the rollback.
+        for b in &blocks {
+            for t in &b.txs {
+                self.mempool.remove(&t.id());
+            }
+        }
+        Ok(())
     }
 
     /// Choose the transactions to put in the next block.
@@ -310,21 +535,98 @@ impl<K: Kv + Send + 'static> ChainView for NodeChain<K> {
             return Err(Reject::Known);
         }
         let (tip, _) = self.tip();
-        if b.header.prev != tip {
-            return Err(Reject::Orphan);
+
+        // Everything that can be judged without training is judged first.
+        //
+        // Verification costs one training, around 40 ms of solid CPU. That is
+        // the designed price of checking a block, but it must only ever be paid
+        // for a block that could plausibly be real: otherwise a peer sends
+        // well-formed rubbish as fast as the socket allows and every node burns
+        // a core on it. None of these checks need the chain state, so they are
+        // nearly free, and each rules out a block that could not be valid
+        // whatever retraining produced.
+        //
+        // The order matters. A claimed weights hash that does not meet its own
+        // claimed target is self-refuting and costs one comparison to reject. A
+        // seed that is not the one this block's position forces means the nano
+        // was not trained for this slot at all. Only a block that passes both is
+        // worth spending a training on.
+        if !matter_core::block::meets_target(&b.header.weights_hash, &b.header.target) {
+            return Err(Reject::Invalid("the claimed weights do not meet the claimed target".into()));
         }
-        // The verification: retrain the nano and see that its weights are the
-        // ones the header claims. One training, however many the miner needed.
+        if b.header.nano.seed != matter_core::block::pot_seed(&b.header.prev, &b.header.miner, b.header.nonce, &b.header.task_id) {
+            return Err(Reject::Invalid("the nano's seed is not the one this position forces".into()));
+        }
+        if b.header.nano.task_id != b.header.task_id {
+            return Err(Reject::Invalid("the nano was trained for a different task".into()));
+        }
+        if b.header.nano.code_version != matter_core::types::TRAINER_CODE_VERSION {
+            return Err(Reject::Invalid("trained by a version of the trainer this node cannot reproduce".into()));
+        }
+        if matter_core::tx_root(&b.txs) != b.header.tx_root || matter_core::swarm_root(&b.swarm) != b.header.swarm_root {
+            return Err(Reject::Invalid("the block's contents do not match its roots".into()));
+        }
+
+        // Now the expensive part: retrain the nano and see that its weights are
+        // the ones the header claims. One training, however many the miner
+        // needed. A block on a competing branch is checked exactly as hard as
+        // one at the tip — a branch is never believed because it claims work,
+        // only because the work is there.
         let Some(data) = self.datasets.get(&b.header.nano.data_hash) else {
             // Cannot check it, so will not accept it. Not the peer's fault.
             return Err(Reject::Orphan);
         };
         let w = train(&data, &b.header.nano, b.header.nano.arch_id, b.header.nano.hparam_id)
             .map_err(|e| Reject::Invalid(format!("{e:?}")))?;
-        self.apply(&b, &w.hash()).map_err(|e| Reject::Invalid(format!("{e:?}")))?;
-        for t in &b.txs {
-            self.mempool.remove(&t.id());
+        let weights_hash = w.hash();
+        if weights_hash != b.header.weights_hash {
+            return Err(Reject::Invalid("retraining produced different weights".into()));
         }
+
+        // The ordinary case: it extends what we already have.
+        if b.header.prev == tip {
+            // apply_block writes the header and claims the height for it.
+            self.apply(&b, &weights_hash).map_err(|e| Reject::Invalid(format!("{e:?}")))?;
+            for t in &b.txs {
+                self.mempool.remove(&t.id());
+            }
+            return Ok(());
+        }
+
+        // Otherwise it belongs to a competing branch. This used to be rejected
+        // outright, which meant two miners finding a block at the same moment
+        // split the network permanently: each half kept its own and refused the
+        // other's for ever, and the chain stopped being one chain. So the block
+        // is kept, and whether it wins is decided by work.
+        let parent_work = {
+            let st = State::new(&mut self.kv);
+            match st.work(&b.header.prev) {
+                Some(w) => w,
+                // Its parent is unknown, so where it sits cannot be judged yet.
+                // Sync will fetch the missing run and it will be offered again.
+                None => return Err(Reject::Orphan),
+            }
+        };
+        let their_work = parent_work.saturating_add(matter_core::block::work_from_target(&b.header.target));
+        let our_work = {
+            let st = State::new(&mut self.kv);
+            st.work(&tip).unwrap_or(0)
+        };
+
+        {
+            let mut st = State::new(&mut self.kv);
+            st.put_header_only(&b.header);
+            st.put_body(&id, &b.encode());
+            st.set_work(&id, their_work);
+        }
+
+        // Equal work keeps what we have. Switching on a tie would have the
+        // network flap between two branches of the same weight, and every node
+        // would pick whichever it happened to hear last.
+        if their_work <= our_work {
+            return Ok(());
+        }
+        self.reorganize(&id).map_err(|e| Reject::Invalid(format!("{e:?}")))?;
         Ok(())
     }
 
@@ -335,6 +637,27 @@ impl<K: Kv + Send + 'static> ChainView for NodeChain<K> {
         }
         if t.verify().is_err() {
             return Err(Reject::Invalid("signature".into()));
+        }
+        // Priced and bounded at the door as well as in a block, so spam is
+        // dropped before it is stored and forwarded to every peer.
+        let size = t.encode().len();
+        if size > params::MAX_TX_BYTES {
+            return Err(Reject::Invalid(format!("{size} bytes is larger than a transaction may be")));
+        }
+        let want = params::min_fee_for(size);
+        if t.body.fee < want {
+            return Err(Reject::Invalid(format!("fee {} does not pay for {size} bytes; {want} is the minimum", t.body.fee)));
+        }
+        if self.mempool.len() >= MEMPOOL_MAX {
+            return Err(Reject::Invalid("the mempool is full".into()));
+        }
+        // One sender cannot take the whole mempool. Without this, a single
+        // funded account can fill it on its own and crowd out everybody else,
+        // because the nonce lookahead lets it hold several at once.
+        let from = t.sender();
+        let mine = self.mempool.values().filter(|x| x.sender() == from).count();
+        if mine >= MEMPOOL_PER_SENDER {
+            return Err(Reject::Invalid("too many pending transactions from this sender".into()));
         }
         // Admission check only: the signature must be good and the nonce must be
         // the sender's next one. Everything else is checked when the transaction

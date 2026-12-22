@@ -6,7 +6,11 @@ use matter_core::keys::Address;
 use matter_core::types::{BookPage, Finding, Target, Task};
 use matter_core::BlockHeader;
 
-use crate::kv::{Kv, Table};
+use crate::kv::{Kv, Table, TABLES};
+
+/// One entry of an undo record: the table and key that changed, and what it held
+/// before. `None` means it did not exist, and is restored by deleting it again.
+pub type UndoEntry = (Table, Vec<u8>, Option<Vec<u8>>);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Account {
@@ -101,6 +105,57 @@ impl<K: Kv> State<'_, K> {
 
     pub fn body(&self, id: &Hash32) -> Option<Vec<u8>> {
         self.kv.get(Table::Bodies, id)
+    }
+
+    /// Store a header without claiming a height for it.
+    ///
+    /// `put_header` also writes the height index, which names the canonical
+    /// block at each height. A block on a competing branch must be kept — it may
+    /// turn out to be the heavier chain — but it must not be indexed as though
+    /// it were canonical, or reads by height would return a block that is not on
+    /// the chain.
+    pub fn put_header_only(&mut self, h: &BlockHeader) {
+        self.kv.put(Table::Headers, &h.id(), &h.encode());
+    }
+
+    pub fn header_by_id(&self, id: &Hash32) -> Option<BlockHeader> {
+        BlockHeader::decode(&self.kv.get(Table::Headers, id)?).ok()
+    }
+
+    /// Point a height at a block, when a reorganisation makes it canonical.
+    pub fn set_height_index(&mut self, height: u64, id: &Hash32) {
+        self.kv.put(Table::HeightIndex, &be(height), id);
+    }
+
+    pub fn clear_height_index(&mut self, height: u64) {
+        self.kv.del(Table::HeightIndex, &be(height));
+    }
+
+    // ---------------- work
+
+    /// Cumulative work from genesis up to and including this block.
+    pub fn work(&self, id: &Hash32) -> Option<u128> {
+        let v = self.kv.get(Table::Work, id)?;
+        Some(u128::from_be_bytes(v.try_into().ok()?))
+    }
+
+    pub fn set_work(&mut self, id: &Hash32, w: u128) {
+        self.kv.put(Table::Work, id, &w.to_be_bytes());
+    }
+
+    // ---------------- undo
+
+    /// Record what every key a block changed held beforehand.
+    pub fn put_undo(&mut self, id: &Hash32, before: &[UndoEntry]) {
+        self.kv.put(Table::Undo, id, &encode_undo(before));
+    }
+
+    pub fn undo(&self, id: &Hash32) -> Option<Vec<UndoEntry>> {
+        decode_undo(&self.kv.get(Table::Undo, id)?)
+    }
+
+    pub fn drop_undo(&mut self, id: &Hash32) {
+        self.kv.del(Table::Undo, id);
     }
 
     pub fn header_at(&self, height: u64) -> Option<BlockHeader> {
@@ -256,4 +311,57 @@ impl<K: Kv> State<'_, K> {
     pub fn book_len(&self) -> usize {
         self.kv.scan(Table::Book, b"").len()
     }
+}
+
+
+/// Undo entries, length-prefixed. Nothing clever: this is read only by the node
+/// that wrote it, never sent to a peer, and never hashed into consensus.
+fn encode_undo(entries: &[UndoEntry]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    for (t, k, v) in entries {
+        out.push(*t as u8);
+        out.extend_from_slice(&(k.len() as u32).to_be_bytes());
+        out.extend_from_slice(k);
+        match v {
+            // A key that did not exist before is restored by deleting it, which
+            // is not the same as restoring it empty.
+            None => out.push(0),
+            Some(val) => {
+                out.push(1);
+                out.extend_from_slice(&(val.len() as u32).to_be_bytes());
+                out.extend_from_slice(val);
+            }
+        }
+    }
+    out
+}
+
+fn decode_undo(raw: &[u8]) -> Option<Vec<UndoEntry>> {
+    let mut p = 0usize;
+    let take = |p: &mut usize, n: usize| -> Option<&[u8]> {
+        if *p + n > raw.len() {
+            return None;
+        }
+        let s = &raw[*p..*p + n];
+        *p += n;
+        Some(s)
+    };
+    let n = u32::from_be_bytes(take(&mut p, 4)?.try_into().ok()?) as usize;
+    let mut out = Vec::with_capacity(n.min(4096));
+    for _ in 0..n {
+        let tag = take(&mut p, 1)?[0];
+        let t = TABLES.iter().copied().find(|t| *t as u8 == tag)?;
+        let kl = u32::from_be_bytes(take(&mut p, 4)?.try_into().ok()?) as usize;
+        let k = take(&mut p, kl)?.to_vec();
+        let v = match take(&mut p, 1)?[0] {
+            0 => None,
+            _ => {
+                let vl = u32::from_be_bytes(take(&mut p, 4)?.try_into().ok()?) as usize;
+                Some(take(&mut p, vl)?.to_vec())
+            }
+        };
+        out.push((t, k, v));
+    }
+    Some(out)
 }

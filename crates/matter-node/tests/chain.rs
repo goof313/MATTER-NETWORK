@@ -124,8 +124,26 @@ fn mine(kv: &mut MemKv, miner: &Address, txs: Vec<Tx>) -> Result<(), ChainErr> {
     push(kv, &b, &w)
 }
 
+/// What a test account starts with.
+///
+/// Transactions used to be free. Now that they are priced by size, and a
+/// SubmitNano carries a whole prediction vector, an account needs a real balance
+/// to transact at all — about 0.001 MATTER for a finding.
+const FUNDED: u64 = matter_core::params::QUANTA_PER_MATTER;
+
 fn tx(sk: &SecretKey, nonce: u64, fee: u64, kind: TxKind) -> Tx {
     Tx::sign(TxBody { nonce, from: sk.public(), fee, kind }, sk)
+}
+
+/// A transaction paying exactly the minimum for its size.
+///
+/// Transactions used to be free, and these tests were written that way. They
+/// are about nonces, authority and payouts rather than about pricing, so they
+/// pay the going rate and leave the fee rules to the tests that cover them.
+fn tx_paid(sk: &SecretKey, nonce: u64, kind: TxKind) -> Tx {
+    let probe = tx(sk, nonce, 0, kind.clone());
+    let fee = matter_core::params::min_fee_for(probe.encode().len());
+    tx(sk, nonce, fee, kind)
 }
 
 // ---------------------------------------------------------------- blocks
@@ -249,11 +267,11 @@ fn transfers_move_money_once_and_only_once() {
 
     // Spending more than you have.
     let broke = key("broke");
-    let t = tx(&broke, 0, 0, TxKind::Transfer { to: bob, amount: 1 });
+    let t = tx_paid(&broke, 0, TxKind::Transfer { to: bob, amount: 1 });
     assert!(matches!(mine(&mut kv, &miner, vec![t]), Err(ChainErr::Tx(TxErr::InsufficientFunds { .. }))));
 
     // A tampered signature.
-    let mut forged = tx(&auth, 1, 0, TxKind::Transfer { to: bob, amount: 1 });
+    let mut forged = tx_paid(&auth, 1, TxKind::Transfer { to: bob, amount: 1 });
     forged.body.kind = TxKind::Transfer { to: bob, amount: 999 };
     assert_eq!(mine(&mut kv, &miner, vec![forged]), Err(ChainErr::Tx(TxErr::BadSignature)));
 }
@@ -269,8 +287,8 @@ fn a_rejected_block_changes_nothing() {
 
     // A block whose first transaction is good and whose second is a replay: it
     // must be rejected whole, with the first transaction's money put back.
-    let good = tx(&auth, 0, 0, TxKind::Transfer { to: bob, amount: 42 });
-    let replay = tx(&auth, 0, 0, TxKind::Transfer { to: bob, amount: 42 });
+    let good = tx_paid(&auth, 0, TxKind::Transfer { to: bob, amount: 42 });
+    let replay = tx_paid(&auth, 0, TxKind::Transfer { to: bob, amount: 42 });
     let (b, w) = block_on(&mut kv, &miner, vec![good, replay], vec![]);
     assert!(push(&mut kv, &b, &w).is_err());
     assert_eq!(State::new(&mut kv).account(&bob).balance, 0, "a half-applied block would have paid bob");
@@ -291,18 +309,18 @@ fn only_the_authority_may_post_a_task_and_only_a_safe_one() {
     let t = task_for(0, auth.address(), &[1, 2, 3]);
 
     // Someone else posting it.
-    let bad = tx(&imposter, 0, 0, TxKind::PostTask(Box::new(t.clone())));
+    let bad = tx_paid(&imposter, 0, TxKind::PostTask(Box::new(t.clone())));
     // Fund the imposter so the failure is about authority, not money.
     {
         let mut st = State::new(&mut kv);
-        st.credit(&imposter.address(), 1_000);
+        st.credit(&imposter.address(), FUNDED);
     }
     assert_eq!(mine(&mut kv, &miner, vec![bad]), Err(ChainErr::Tx(TxErr::NotAuthority)));
 
     // A target the chain has never recorded.
     let mut unknown = t.clone();
     unknown.target_id = seed("ghost");
-    let txu = tx(&auth, 0, 0, TxKind::PostTask(Box::new(unknown)));
+    let txu = tx_paid(&auth, 0, TxKind::PostTask(Box::new(unknown)));
     assert_eq!(mine(&mut kv, &miner, vec![txu]), Err(ChainErr::Tx(TxErr::UnknownTarget)));
 
     // An excluded purpose: refused by consensus, not by policy.
@@ -314,14 +332,14 @@ fn only_the_authority_may_post_a_task_and_only_a_safe_one() {
     }
     let mut bad_task = t.clone();
     bad_task.target_id = nasty.id();
-    let txn = tx(&auth, 0, 0, TxKind::PostTask(Box::new(bad_task)));
+    let txn = tx_paid(&auth, 0, TxKind::PostTask(Box::new(bad_task)));
     assert!(matches!(mine(&mut kv, &miner, vec![txn]), Err(ChainErr::Tx(TxErr::Safety(_)))));
 
     // The real thing works, and only once for that epoch.
-    let ok = tx(&auth, 0, 0, TxKind::PostTask(Box::new(t.clone())));
+    let ok = tx_paid(&auth, 0, TxKind::PostTask(Box::new(t.clone())));
     assert_eq!(mine(&mut kv, &miner, vec![ok]), Ok(()));
     assert_eq!(State::new(&mut kv).task(0).unwrap(), t);
-    let again = tx(&auth, 1, 0, TxKind::PostTask(Box::new(t)));
+    let again = tx_paid(&auth, 1, TxKind::PostTask(Box::new(t)));
     assert_eq!(mine(&mut kv, &miner, vec![again]), Err(ChainErr::Tx(TxErr::TaskSlotTaken)));
 }
 
@@ -349,7 +367,7 @@ fn chain_with_task(truth: &[i32]) -> (MemKv, Task, SecretKey) {
     let auth = key("authority");
     let miner = key("miner").address();
     let t = task_for(0, auth.address(), truth);
-    let post = tx(&auth, 0, 0, TxKind::PostTask(Box::new(t.clone())));
+    let post = tx_paid(&auth, 0, TxKind::PostTask(Box::new(t.clone())));
     mine(&mut kv, &miner, vec![post]).unwrap();
     (kv, t, auth)
 }
@@ -363,17 +381,17 @@ fn a_nano_is_claimed_by_its_seed_so_nothing_can_be_stolen() {
     let bob = key("bob");
     {
         let mut st = State::new(&mut kv);
-        st.credit(&alice.address(), 1_000);
-        st.credit(&bob.address(), 1_000);
+        st.credit(&alice.address(), FUNDED);
+        st.credit(&bob.address(), FUNDED);
     }
     let f = finding_for(&task, "n0", alice.address(), truth.clone());
-    assert_eq!(mine(&mut kv, &miner, vec![tx(&alice, 0, 0, TxKind::SubmitNano(Box::new(f.clone())))]), Ok(()));
+    assert_eq!(mine(&mut kv, &miner, vec![tx_paid(&alice, 0, TxKind::SubmitNano(Box::new(f.clone())))]), Ok(()));
 
     // Bob re-submitting Alice's seed collides with her claim. This is why no
     // commit-reveal phase is needed.
     let stolen = finding_for(&task, "n0", bob.address(), truth.clone());
     assert_eq!(
-        mine(&mut kv, &miner, vec![tx(&bob, 0, 0, TxKind::SubmitNano(Box::new(stolen)))]),
+        mine(&mut kv, &miner, vec![tx_paid(&bob, 0, TxKind::SubmitNano(Box::new(stolen)))]),
         Err(ChainErr::Tx(TxErr::DuplicateNano))
     );
 
@@ -381,7 +399,7 @@ fn a_nano_is_claimed_by_its_seed_so_nothing_can_be_stolen() {
     let mut wrong = finding_for(&task, "n1", bob.address(), truth.clone());
     wrong.nano.data_hash = seed("other data");
     assert_eq!(
-        mine(&mut kv, &miner, vec![tx(&bob, 0, 0, TxKind::SubmitNano(Box::new(wrong)))]),
+        mine(&mut kv, &miner, vec![tx_paid(&bob, 0, TxKind::SubmitNano(Box::new(wrong)))]),
         Err(ChainErr::Tx(TxErr::WrongDataset))
     );
 
@@ -389,7 +407,7 @@ fn a_nano_is_claimed_by_its_seed_so_nothing_can_be_stolen() {
     let auth = key("authority");
     let self_dealt = finding_for(&task, "n2", auth.address(), truth);
     assert_eq!(
-        mine(&mut kv, &miner, vec![tx(&auth, 1, 0, TxKind::SubmitNano(Box::new(self_dealt)))]),
+        mine(&mut kv, &miner, vec![tx_paid(&auth, 1, TxKind::SubmitNano(Box::new(self_dealt)))]),
         Err(ChainErr::Tx(TxErr::ProposerCannotMine))
     );
 }
@@ -401,7 +419,7 @@ fn the_answers_cannot_be_revealed_early_or_forged() {
     let miner = key("miner").address();
 
     // Revealing during the submission window would hand miners the answers.
-    let early = tx(&auth, 1, 0, TxKind::RevealHoldout { epoch: 0, values: truth.clone() });
+    let early = tx_paid(&auth, 1, TxKind::RevealHoldout { epoch: 0, values: truth.clone() });
     assert_eq!(mine(&mut kv, &miner, vec![early]), Err(ChainErr::Tx(TxErr::RevealTooEarly)));
 
     // Reach the close of submissions.
@@ -410,14 +428,14 @@ fn the_answers_cannot_be_revealed_early_or_forged() {
     }
 
     // Values that do not match the commitment.
-    let forged = tx(&auth, 1, 0, TxKind::RevealHoldout { epoch: 0, values: vec![9, 9, 9, 9, 9] });
+    let forged = tx_paid(&auth, 1, TxKind::RevealHoldout { epoch: 0, values: vec![9, 9, 9, 9, 9] });
     assert_eq!(mine(&mut kv, &miner, vec![forged]), Err(ChainErr::Tx(TxErr::BadReveal)));
 
     // The real answers, once.
-    let good = tx(&auth, 1, 0, TxKind::RevealHoldout { epoch: 0, values: truth.clone() });
+    let good = tx_paid(&auth, 1, TxKind::RevealHoldout { epoch: 0, values: truth.clone() });
     assert_eq!(mine(&mut kv, &miner, vec![good]), Ok(()));
     assert_eq!(State::new(&mut kv).reveal(0), Some(truth.clone()));
-    let twice = tx(&auth, 2, 0, TxKind::RevealHoldout { epoch: 0, values: truth });
+    let twice = tx_paid(&auth, 2, TxKind::RevealHoldout { epoch: 0, values: truth });
     assert_eq!(mine(&mut kv, &miner, vec![twice]), Err(ChainErr::Tx(TxErr::AlreadyRevealed)));
 }
 
@@ -432,7 +450,7 @@ fn run_epoch(submit_good: bool) -> (MemKv, Task, Vec<Address>) {
     {
         let mut st = State::new(&mut kv);
         for m in &miners {
-            st.credit(&m.address(), 1_000);
+            st.credit(&m.address(), FUNDED);
         }
     }
     for (i, m) in miners.iter().enumerate() {
@@ -443,12 +461,12 @@ fn run_epoch(submit_good: bool) -> (MemKv, Task, Vec<Address>) {
             _ => truth.iter().rev().copied().collect(),
         };
         let f = finding_for(&task, &format!("nano{i}"), m.address(), preds);
-        mine(&mut kv, &miner, vec![tx(m, 0, 0, TxKind::SubmitNano(Box::new(f)))]).unwrap();
+        mine(&mut kv, &miner, vec![tx_paid(m, 0, TxKind::SubmitNano(Box::new(f)))]).unwrap();
     }
     while State::new(&mut kv).height() + 1 < params::SUBMIT_END {
         mine(&mut kv, &miner, vec![]).unwrap();
     }
-    let reveal = tx(&auth, 1, 0, TxKind::RevealHoldout { epoch: 0, values: truth });
+    let reveal = tx_paid(&auth, 1, TxKind::RevealHoldout { epoch: 0, values: truth });
     mine(&mut kv, &miner, vec![reveal]).unwrap();
     (kv, task, miners.iter().map(|m| m.address()).collect())
 }
@@ -464,7 +482,9 @@ fn an_epoch_scores_and_pays_by_rank() {
     let mid = st.account(&miners[1]).balance;
     let worst = st.account(&miners[2]).balance;
     assert!(best > mid, "a better nano must earn more: {best} vs {mid}");
-    assert!(worst <= 1_000, "an inverted prediction scores below baseline and earns nothing");
+    // The inverted one paid its submission fee and earned nothing back, so it
+    // is strictly worse off than it started.
+    assert!(worst < FUNDED, "an inverted prediction scores below baseline and earns nothing: {worst}");
 
     // Every paid finding became a page in the book.
     assert_eq!(st.book_len(), 2, "two findings beat the baseline");
@@ -481,15 +501,19 @@ fn without_the_answers_the_pool_rolls_over_rather_than_paying_out_on_faith() {
     let m = key("m0");
     {
         let mut st = State::new(&mut kv);
-        st.credit(&m.address(), 1_000);
+        st.credit(&m.address(), FUNDED);
     }
     let f = finding_for(&task, "nano", m.address(), truth.clone());
-    mine(&mut kv, &miner, vec![tx(&m, 0, 0, TxKind::SubmitNano(Box::new(f)))]).unwrap();
+    mine(&mut kv, &miner, vec![tx_paid(&m, 0, TxKind::SubmitNano(Box::new(f)))]).unwrap();
     while State::new(&mut kv).height() < params::SUBMIT_END {
         mine(&mut kv, &miner, vec![]).unwrap();
     }
     let st = State::new(&mut kv);
-    assert_eq!(st.account(&m.address()).balance, 1_000, "nothing is paid without revealed answers");
+    // Less than it started with, because submitting cost a fee, and no more
+    // than that, because no reward was paid.
+    let left = st.account(&m.address()).balance;
+    assert!(left < FUNDED, "the submission's fee should have been spent");
+    assert!(left > 0, "but the fee should not consume the whole balance");
     assert_eq!(st.pool(0), 0);
     assert!(st.pool(1) > 0, "the whole pool rolls over");
     assert_eq!(st.book_len(), 0);
@@ -516,21 +540,23 @@ fn challenges_are_settled_by_the_rerun_and_nothing_else() {
     let challenger = key("challenger");
     {
         let mut st = State::new(&mut kv);
-        st.credit(&challenger.address(), paid * 2);
+        // The stake, twice over, plus room for the fees on the four challenge
+        // transactions this test sends. A stake is not a fee: both are paid.
+        st.credit(&challenger.address(), paid * 2 + FUNDED);
     }
     let miner = key("miner").address();
 
     // The stake must be exactly what the finding was paid.
-    let wrong = tx(&challenger, 0, 0, TxKind::Challenge { finding_id: page.finding_id, stake: paid - 1 });
+    let wrong = tx_paid(&challenger, 0, TxKind::Challenge { finding_id: page.finding_id, stake: paid - 1 });
     assert_eq!(mine(&mut kv, &miner, vec![wrong]), Err(ChainErr::Tx(TxErr::WrongStake { expected: paid })));
 
     // Challenging something that was never paid.
-    let ghost = tx(&challenger, 0, 0, TxKind::Challenge { finding_id: seed("ghost"), stake: 1 });
+    let ghost = tx_paid(&challenger, 0, TxKind::Challenge { finding_id: seed("ghost"), stake: 1 });
     assert_eq!(mine(&mut kv, &miner, vec![ghost]), Err(ChainErr::Tx(TxErr::UnknownFinding)));
 
-    let good = tx(&challenger, 0, 0, TxKind::Challenge { finding_id: page.finding_id, stake: paid });
+    let good = tx_paid(&challenger, 0, TxKind::Challenge { finding_id: page.finding_id, stake: paid });
     assert_eq!(mine(&mut kv, &miner, vec![good]), Ok(()));
-    let again = tx(&challenger, 1, 0, TxKind::Challenge { finding_id: page.finding_id, stake: paid });
+    let again = tx_paid(&challenger, 1, TxKind::Challenge { finding_id: page.finding_id, stake: paid });
     assert_eq!(mine(&mut kv, &miner, vec![again]), Err(ChainErr::Tx(TxErr::AlreadyChallenged)));
 
     // It reproduces: the challenger's stake goes to the finding's miner.
@@ -565,10 +591,13 @@ fn a_finding_that_does_not_reproduce_is_struck_and_clawed_back() {
     let challenger = key("challenger");
     {
         let mut st = State::new(&mut kv);
-        st.credit(&challenger.address(), paid);
+        // The stake, plus the fee to send the challenge at all.
+        st.credit(&challenger.address(), paid + FUNDED);
     }
     let miner = key("miner").address();
-    let c = tx(&challenger, 0, 0, TxKind::Challenge { finding_id: page.finding_id, stake: paid });
+    let before_challenger = State::new(&mut kv).account(&challenger.address()).balance;
+    let c = tx_paid(&challenger, 0, TxKind::Challenge { finding_id: page.finding_id, stake: paid });
+    let fee = c.body.fee;
     mine(&mut kv, &miner, vec![c]).unwrap();
     {
         let mut st = State::new(&mut kv);
@@ -578,7 +607,14 @@ fn a_finding_that_does_not_reproduce_is_struck_and_clawed_back() {
     assert!(st.page(&page.finding_id).is_none(), "a finding that does not reproduce leaves the book");
     assert_eq!(st.payout(&page.finding_id), 0);
     assert_eq!(st.account(&liar).balance, before_liar - paid, "the payout is clawed back");
-    assert_eq!(st.account(&challenger.address()).balance, paid * 2, "the challenger takes the stake");
+    // Staked `paid` and got back twice that — their own stake and the payout
+    // clawed back from the finding that did not reproduce — less the fee it
+    // cost to send the challenge.
+    assert_eq!(
+        st.account(&challenger.address()).balance,
+        before_challenger + paid - fee,
+        "the challenger takes the stake"
+    );
 }
 
 // ---------------------------------------------------------------- difficulty
@@ -595,4 +631,57 @@ fn difficulty_follows_the_chain_it_is_given() {
     let next = State::new(&mut kv).height() + 1;
     let d = required_difficulty(&State::new(&mut kv), next);
     assert!(d >= 1, "difficulty stays defined: {d}");
+}
+
+/// Space in a block has to be paid for.
+///
+/// A post-quantum transfer carries 5,261 bytes of public key and signature, and
+/// a block may hold 4,000 of them. Free, that is 21 MB per block that every node
+/// must verify, store and forward, for nothing — a denial of service anyone who
+/// can sign is able to mount indefinitely. Charging per byte makes it ruinous to
+/// repeat while staying negligible for somebody actually sending money.
+#[test]
+fn a_transaction_must_pay_for_the_space_it_takes() {
+    let mut kv = chain();
+    let auth = key("auth");
+    let bob = key("bob").address();
+    let miner = key("miner").address();
+    {
+        let mut st = State::new(&mut kv);
+        st.credit(&auth.address(), FUNDED * 10);
+    }
+
+    // Free is refused.
+    let free = tx(&auth, 0, 0, TxKind::Transfer { to: bob, amount: 1 });
+    let size = free.encode().len();
+    let want = params::min_fee_for(size);
+    assert!(size > 5_000, "a post-quantum transfer really is this big: {size} bytes");
+    assert_eq!(
+        mine(&mut kv, &miner, vec![free]),
+        Err(ChainErr::Tx(TxErr::FeeTooLow { paid: 0, want })),
+        "a transaction paying nothing cannot be mined"
+    );
+
+    // A penny short is refused too, or the rule has a hole in it.
+    let short = tx(&auth, 0, want - 1, TxKind::Transfer { to: bob, amount: 1 });
+    assert_eq!(
+        mine(&mut kv, &miner, vec![short]),
+        Err(ChainErr::Tx(TxErr::FeeTooLow { paid: want - 1, want })),
+        "underpaying by one quantum is still underpaying"
+    );
+
+    // Paying the rate works, and the fee reaches the miner who carried it.
+    let before = State::new(&mut kv).account(&miner).balance;
+    let paid = tx(&auth, 0, want, TxKind::Transfer { to: bob, amount: 1 });
+    assert_eq!(mine(&mut kv, &miner, vec![paid]), Ok(()));
+    let st = State::new(&mut kv);
+    assert_eq!(st.account(&bob).balance, 1);
+    assert!(
+        st.account(&miner).balance >= before + want,
+        "the fee should go to the miner who put it in a block"
+    );
+
+    // And the price is small enough to be usable: well under a thousandth of a
+    // MATTER to send money.
+    assert!(want < params::QUANTA_PER_MATTER / 1_000, "{want} quanta is too much to charge for a transfer");
 }

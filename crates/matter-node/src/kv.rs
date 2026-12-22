@@ -42,9 +42,24 @@ pub enum Table {
     FindingIndex = 13,
     /// Full block bodies, so this node can serve blocks to peers.
     Bodies = 14,
+    /// Block id → the values every key it changed held beforehand.
+    ///
+    /// This is what makes a reorganisation possible. Applying a block is a set
+    /// of writes; undoing one means putting back what those keys held before,
+    /// so the previous values are recorded at the moment they are overwritten.
+    /// Replaying the whole chain from genesis would also work and need no
+    /// storage, but a node would stall for minutes on a one-block fork.
+    Undo = 15,
+    /// Block id → cumulative work from genesis, as a big-endian u128.
+    ///
+    /// Height cannot decide between branches: two chains of the same length can
+    /// represent very different amounts of training, and a miner can always
+    /// make a long chain of easy blocks. Work can only be accumulated by doing
+    /// it.
+    Work = 16,
 }
 
-pub const TABLES: [Table; 15] = [
+pub const TABLES: [Table; 17] = [
     Table::Meta,
     Table::Accounts,
     Table::Headers,
@@ -60,6 +75,8 @@ pub const TABLES: [Table; 15] = [
     Table::Book,
     Table::FindingIndex,
     Table::Bodies,
+    Table::Undo,
+    Table::Work,
 ];
 
 impl Table {
@@ -80,6 +97,8 @@ impl Table {
             Table::Book => "book",
             Table::FindingIndex => "finding_index",
             Table::Bodies => "bodies",
+            Table::Undo => "undo",
+            Table::Work => "work",
         }
     }
 }

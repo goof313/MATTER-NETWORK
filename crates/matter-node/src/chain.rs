@@ -47,10 +47,24 @@ pub enum ChainErr {
     /// The block claims a task that is not the open one for its epoch.
     WrongTask,
     Tx(TxErr),
+    /// A reorganisation could not be carried out, and the chain was left where
+    /// it was. The usual causes are a missing block body on the other branch, a
+    /// missing undo record, or a fork deeper than a node will follow.
+    CannotReorganize(&'static str),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TxErr {
+    /// Does not pay for the space it takes up.
+    FeeTooLow {
+        paid: u64,
+        want: u64,
+    },
+    /// Larger than any transaction is allowed to be.
+    TooLarge {
+        size: usize,
+        max: usize,
+    },
     BadSignature,
     /// Nonce is not the account's next one: a replay, or out of order.
     BadNonce {
@@ -215,6 +229,22 @@ pub fn apply_block<K: Kv>(
 /// Apply one transaction, returning its fee.
 pub(crate) fn apply_tx<K: Kv>(st: &mut State<K>, tx: &Tx, h: &BlockHeader) -> Result<u64, TxErr> {
     tx.verify().map_err(|_| TxErr::BadSignature)?;
+
+    // Price and size, before anything else is read.
+    //
+    // A post-quantum transfer is about 5.3 KB, so 4,000 of them fill a block
+    // with 21 MB that every node must store and forward. Free, that is a
+    // denial of service anyone can mount; and checking it only at mempool
+    // admission would be no defence, because a miner can put its own cheap
+    // transactions straight into a block.
+    let size = tx.encode().len();
+    if size > params::MAX_TX_BYTES {
+        return Err(TxErr::TooLarge { size, max: params::MAX_TX_BYTES });
+    }
+    let want = params::min_fee_for(size);
+    if tx.body.fee < want {
+        return Err(TxErr::FeeTooLow { paid: tx.body.fee, want });
+    }
     let from = tx.sender();
     let acc = st.account(&from);
     if tx.body.nonce != acc.nonce {
@@ -458,5 +488,9 @@ pub fn genesis<K: Kv>(st: &mut State<K>, authority: &Address) -> Hash32 {
     st.put_header(&h);
     st.put_body(&id, &Block { header: h, txs: vec![], swarm: vec![] }.encode());
     st.set_tip(&id, 0);
+    // Genesis is where cumulative work starts. Without this every branch
+    // comparison walks back to a block with no recorded work and gives up, so
+    // fork choice would never fire.
+    st.set_work(&id, 0);
     id
 }

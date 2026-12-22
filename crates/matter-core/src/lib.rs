@@ -74,6 +74,34 @@ pub mod params {
     /// Blocks a finding can be challenged for (30 days).
     pub const CHALLENGE_BLOCKS: u64 = 30 * 24 * 60;
 
+    /// The least a transaction must pay per byte it occupies, in quanta.
+    ///
+    /// Post-quantum signatures make a transaction expensive to carry: an ML-DSA-65
+    /// public key and signature are 5,261 bytes between them, so one transfer is
+    /// about twenty times the size of a conventional one. Without a price per
+    /// byte a sender can fill a block with 4,000 of them for nothing, and every
+    /// node on the network stores and forwards 21 MB on their behalf. At this
+    /// rate a transfer costs about 0.0005 MATTER, which is nothing to a person
+    /// sending money and ruinous to anyone sending millions.
+    ///
+    /// This is a consensus rule and not merely a mempool policy. A node that
+    /// only refused cheap transactions at admission would still accept a block
+    /// full of them from a miner who did not, which is exactly the case that
+    /// matters: the attacker and the miner can be the same person.
+    pub const MIN_FEE_PER_BYTE: u64 = 10;
+
+    /// The least any transaction must pay, whatever its size.
+    pub const MIN_FEE: u64 = 1_000;
+
+    /// The most a transaction may occupy. A block carries at most
+    /// `MAX_TXS_PER_BLOCK` of them, so this also bounds a block.
+    pub const MAX_TX_BYTES: usize = 64 * 1024;
+
+    /// The least fee a transaction of this size may pay.
+    pub fn min_fee_for(size: usize) -> u64 {
+        MIN_FEE.max(size as u64 * MIN_FEE_PER_BYTE)
+    }
+
     const _: () = assert!(MINER_SHARE_BPS + TASK_SHARE_BPS == 10_000);
     const _: () = assert!(SUBMIT_END < EPOCH_BLOCKS);
 

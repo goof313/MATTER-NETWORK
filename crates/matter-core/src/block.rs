@@ -262,3 +262,26 @@ impl Block {
         Ok(Block { header, txs, swarm })
     }
 }
+
+
+/// How much work a target represents: how many trainings, on average, a miner
+/// must perform for one weights hash to land at or below it.
+///
+/// This is what branches are compared by. Height cannot do it — two chains of
+/// the same length can hold very different amounts of training, and a miner who
+/// can lower difficulty can always produce a longer chain of easier blocks.
+/// Work can only be accumulated by spending it.
+///
+/// `2^256 / (target + 1)`, computed as `2^255 / (target/2 + 1)` to stay inside
+/// 256 bits, then returned as a u128 so cumulative work over a long chain does
+/// not overflow. Saturates rather than wrapping: a wrap would read as a chain
+/// with almost no work behind it.
+pub fn work_from_target(target: &Hash32) -> u128 {
+    // The top 128 bits are enough to rank targets: difficulty never gets near
+    // the precision below that, and every node truncates identically.
+    let hi = u128::from_be_bytes(target[..16].try_into().expect("16 bytes"));
+    if hi == 0 {
+        return u128::MAX;
+    }
+    u128::MAX / hi
+}

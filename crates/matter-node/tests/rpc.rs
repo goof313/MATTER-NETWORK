@@ -141,7 +141,10 @@ async fn a_miner_is_given_work_it_can_act_on() {
 async fn a_wallet_can_send_and_a_forgery_cannot() {
     let (rpc, sk, dir) = start("wallet").await;
     let to = SecretKey::from_seed([9u8; 32]).address();
-    let tx = Tx::sign(TxBody { nonce: 0, from: sk.public(), fee: 0, kind: TxKind::Transfer { to, amount: 5 } }, &sk);
+    // Priced by size: a post-quantum transfer is about 5.3 KB and pays for it.
+    let body = |fee| TxBody { nonce: 0, from: sk.public(), fee, kind: TxKind::Transfer { to, amount: 5 } };
+    let probe = Tx::sign(body(0), &sk);
+    let tx = Tx::sign(body(matter_core::params::min_fee_for(probe.encode().len())), &sk);
     let raw = hex(&tx.encode());
 
     // Forge it: flip bytes deep inside the signature, keeping the length
@@ -267,6 +270,80 @@ async fn a_gpu_miner_can_submit_a_nonce_and_get_a_block() {
 
     let (_, body) = request(rpc, "GET", "/v1/status", None).await;
     assert_eq!(field(&body, "height"), Some("1"), "the chain should have grown: {body}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A peer must not be able to make this node train for nothing.
+///
+/// Verifying a block costs one training, around 40 ms of solid CPU. That is the
+/// designed price and it is cheap against the millions a miner performs — but it
+/// must only be paid for a block that could plausibly be real. A node that
+/// trained first and checked afterwards could be made to burn a core by anyone
+/// able to open a socket and send well-formed rubbish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rubbish_blocks_are_refused_without_training() {
+    use matter_core::types::NanoSpec;
+    use std::time::Instant;
+
+    let (rpc, sk, dir) = start("cheap").await;
+    let (_, body) = request(rpc, "GET", "/v1/work", None).await;
+    let prev: matter_core::hash::Hash32 =
+        matter_core::hash::unhex(field(&body, "prev").unwrap()).unwrap().try_into().unwrap();
+
+    // A block that claims weights which do not meet its own target. Nothing
+    // about it needs training to refuse: the claim refutes itself.
+    let junk = matter_core::Block {
+        header: matter_core::BlockHeader {
+            version: 1,
+            prev,
+            height: 1,
+            time_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+            epoch: 0,
+            task_id: [0u8; 32],
+            miner: sk.address(),
+            nonce: 1,
+            nano: NanoSpec {
+                task_id: [0u8; 32],
+                // The seed this position really does force, so the block gets
+                // past the binding check and the target check is what has to
+                // stop it. Otherwise this test passes for the wrong reason.
+                seed: matter_core::block::pot_seed(&prev, &sk.address(), 1, &[0u8; 32]),
+                arch_id: matter_train::ARCH_FP1024_H16,
+                hparam_id: matter_train::HP_DEFAULT,
+                data_hash: matter_train::synth::idle().hash(),
+                code_version: matter_core::types::TRAINER_CODE_VERSION,
+            },
+            // Claims a hash of all ones against a target of all zeroes: as far
+            // from meeting it as a block can be.
+            weights_hash: [0xffu8; 32],
+            tx_root: matter_core::tx_root(&[]),
+            swarm_root: matter_core::swarm_root(&[]),
+            target: [0u8; 32],
+        },
+        txs: vec![],
+        swarm: vec![],
+    };
+
+    let hex = matter_core::hash::hex(&junk.encode());
+    let payload = format!("{{\"hex\":\"{hex}\"}}");
+
+    let t = Instant::now();
+    let rounds = 20;
+    for _ in 0..rounds {
+        let (code, _) = request(rpc, "POST", "/v1/submit", Some(&payload)).await;
+        assert_eq!(code, 400, "self-refuting blocks must be refused");
+    }
+    let each = t.elapsed() / rounds;
+
+    // One training is tens of milliseconds. Refusing these should be orders of
+    // magnitude under that; the generous bound here is about catching a
+    // regression that puts training back in front of the cheap checks, not
+    // about measuring the machine.
+    assert!(
+        each < std::time::Duration::from_millis(15),
+        "refusing a self-refuting block took {each:?} each, which suggests it is being trained first"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }

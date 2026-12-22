@@ -183,16 +183,17 @@ fn a_submitted_transfer_is_picked_up_by_a_miner_and_confirms() {
     assert!(funded > 0, "the genesis faucet should have funded the authority");
 
     let amount = funded / 4;
-    let fee = 0u64;
-    let t = matter_core::Tx::sign(
-        matter_core::TxBody {
-            nonce: 0,
-            from: authority.public(),
-            fee,
-            kind: matter_core::TxKind::Transfer { to: bob.address(), amount },
-        },
-        &authority,
-    );
+    // Transactions are priced by the space they take: a post-quantum transfer
+    // is about 5.3 KB, so it pays for 5.3 KB.
+    let body = |fee| matter_core::TxBody {
+        nonce: 0,
+        from: authority.public(),
+        fee,
+        kind: matter_core::TxKind::Transfer { to: bob.address(), amount },
+    };
+    let probe = matter_core::Tx::sign(body(0), &authority);
+    let fee = matter_core::params::min_fee_for(probe.encode().len());
+    let t = matter_core::Tx::sign(body(fee), &authority);
     let tx_id = t.id();
 
     // 1. the wallet submits it
@@ -212,5 +213,72 @@ fn a_submitted_transfer_is_picked_up_by_a_miner_and_confirms() {
     let bal = chain.state().account(&bob.address()).balance;
     let pending = chain.mempool().len();
     assert_eq!(bal, amount, "bob should have been paid by the confirmed block");
+    assert!(fee > 0, "and the transfer paid for the space it took");
     assert_eq!(pending, 0, "a confirmed transaction must leave the mempool");
+}
+
+/// Two miners finding a block at the same moment must not split the network.
+///
+/// `accept_block` used to refuse anything that did not build on the tip, which
+/// meant each half of the network kept its own block, refused the other's for
+/// ever, and the chain stopped being one chain. There was no fork choice at all:
+/// no cumulative work, no way to store a competing branch, and no way to undo a
+/// block once applied.
+#[test]
+fn a_heavier_branch_wins_and_the_chain_reorganises() {
+    let dir = tmp("reorg");
+    let data = matter_train::synth::dataset([5u8; 32], 300, NOW + 86_400);
+    let authority = SecretKey::from_seed(tagged("MATTER/TEST", &[b"auth"]));
+    let rival = SecretKey::from_seed(tagged("MATTER/TEST", &[b"rival"]));
+    let mut chain = make_chain(&dir, &data, &authority);
+    let (root, _) = matter_p2p::ChainView::tip(&chain);
+
+    // Our own block at height 1.
+    let ours = mine(&mut chain, &data, &authority, 1, root);
+    let (tip, height) = matter_p2p::ChainView::tip(&chain);
+    assert_eq!(height, 1);
+    assert_eq!(tip, ours.id());
+
+    // A rival block at the same height, on the same parent. Built on a separate
+    // chain at the same state, so it is a genuine competitor rather than a
+    // block this node has already seen.
+    let rival_dir = tmp("reorg-rival");
+    // Same authority, so the same genesis: the branches must share a root to
+    // be branches of one chain at all.
+    let mut rival_chain = make_chain(&rival_dir, &data, &authority);
+    let theirs_1 = mine(&mut rival_chain, &data, &rival, 1, root);
+    let theirs_2 = mine(&mut rival_chain, &data, &rival, 2, theirs_1.id());
+
+    // Their first block ties on work, so nothing should move: switching on a tie
+    // would make the network flap between equal branches.
+    matter_p2p::ChainView::accept_block(&mut chain, theirs_1.clone()).expect("a competing block is kept, not refused");
+    let (tip, height) = matter_p2p::ChainView::tip(&chain);
+    assert_eq!(tip, ours.id(), "an equal-work branch must not displace ours");
+    assert_eq!(height, 1);
+    assert!(matter_p2p::ChainView::has_block(&chain, &theirs_1.id()), "but it must be kept for later");
+
+    // Their second block makes their branch heavier, and now we must switch.
+    matter_p2p::ChainView::accept_block(&mut chain, theirs_2.clone()).expect("the heavier branch applies");
+    let (tip, height) = matter_p2p::ChainView::tip(&chain);
+    assert_eq!(height, 2, "the chain should have followed the heavier branch");
+    assert_eq!(tip, theirs_2.id());
+
+    // The block we mined is no longer canonical, but it is still here: it may
+    // become canonical again.
+    assert!(matter_p2p::ChainView::has_block(&chain, &ours.id()));
+    let canonical_1 = chain.state().header_at(1).expect("height 1 is filled");
+    assert_eq!(canonical_1.id(), theirs_1.id(), "height 1 must now name their block, not ours");
+
+    // And the rolled-back block's miner must no longer hold its reward.
+    let ours_reward = chain.state().account(&authority.address()).balance;
+    let theirs_reward = chain.state().account(&rival.address()).balance;
+    assert!(theirs_reward > 0, "the new branch's miner should have been paid");
+    assert_eq!(
+        ours_reward,
+        matter_core::params::GENESIS_FAUCET,
+        "the undone block's reward must have been taken back, leaving only the faucet"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&rival_dir).ok();
 }
