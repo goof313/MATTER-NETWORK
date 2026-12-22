@@ -294,10 +294,17 @@ fn spearman_endpoints_and_determinism() {
 
 #[test]
 fn ties_get_averaged_ranks() {
-    // Every value identical: all ranks equal, perfect correlation with itself.
+    // Every value identical: all ranks equal.
     let flat = vec![5i32; 8];
     assert_eq!(ranks_doubled(&flat), vec![9i64; 8]);
-    assert_eq!(spearman_scaled(&flat, &flat), Some(SCORE_SCALE));
+    // Correlating a flat column with itself is 0/0, and it used to be reported
+    // as a perfect 1.0. That cannot stand: it would mean a nano emitting a
+    // single constant scored perfectly whenever the scored column happened to
+    // be constant as well. With no rank variance there is nothing to correlate,
+    // so there is no score, and a finding with no score is paid nothing.
+    assert_eq!(spearman_scaled(&flat, &flat), None);
+    // A column that does vary still correlates with itself perfectly.
+    assert_eq!(spearman_scaled(&[1, 2, 3, 4], &[1, 2, 3, 4]), Some(SCORE_SCALE));
     // One tied pair at the bottom: ranks 1 and 2 average to 1.5, doubled = 3.
     assert_eq!(ranks_doubled(&[1, 1, 2]), vec![3, 3, 6]);
 }
@@ -504,4 +511,49 @@ fn a_new_wallet_can_be_made_on_this_machine() {
     assert_ne!(a.entropy(), b.entropy(), "two wallets must not come out the same");
     assert_eq!(a.words().len(), 24);
     assert_ne!(a.address(), b.address());
+}
+
+/// A nano that predicts the same number for every compound must earn nothing.
+///
+/// The d-squared form of Spearman is only valid when neither side has ties.
+/// Given a constant prediction every predicted rank is the mean rank, and the
+/// arithmetic collapsed to exactly half of SCORE_SCALE. A model that had learnt
+/// nothing scored 0.500, while a swarm genuinely ranking real held-out compounds
+/// scored about 0.243. Findings are paid in score order, so emitting a constant
+/// was not merely permitted, it paid twice as well as doing the work — and a
+/// long enough training run arrives there on its own.
+#[test]
+fn a_constant_prediction_earns_nothing() {
+    use matter_core::score::{payouts, rank_findings, spearman_scaled, Scored, SCORE_SCALE};
+
+    let n = 400usize;
+    let truth: Vec<i32> = (0..n as i32).map(|i| i * 37 % 991).collect();
+
+    // No rank variance at all: nothing to correlate against.
+    assert_eq!(spearman_scaled(&vec![7i32; n], &truth), None, "a flat prediction has no correlation");
+
+    // Nearly flat is not a loophole either: two values carry almost no ordering.
+    let two: Vec<i32> = (0..n).map(|i| (i % 2) as i32).collect();
+    let two_score = spearman_scaled(&two, &truth).unwrap_or(0);
+    assert!(
+        two_score.abs() < SCORE_SCALE / 20,
+        "a two-valued prediction should score near zero, got {two_score}"
+    );
+
+    // A weak but real model — the sort of score the pooled panel actually
+    // reaches — must beat both of them.
+    let weak: Vec<i32> =
+        truth.iter().enumerate().map(|(i, &t)| t / 4 + ((i as i32 * 619) % 700) - 350).collect();
+    let weak_score = spearman_scaled(&weak, &truth).expect("a real prediction scores");
+    assert!(weak_score > two_score, "real ranking {weak_score} must beat noise {two_score}");
+
+    // And through the payout path: a flat finding is ranked last and paid zero.
+    let ranked = rank_findings(vec![
+        Scored { finding_id: [1u8; 32], primary: spearman_scaled(&vec![7i32; n], &truth).unwrap_or(i64::MIN), secondary: 0 },
+        Scored { finding_id: [2u8; 32], primary: weak_score, secondary: 0 },
+    ]);
+    assert_eq!(ranked[0].finding_id, [2u8; 32], "the real model must rank first");
+    let (pay, _) = payouts(1_000_000, &ranked, 10_000);
+    assert_eq!(pay[1], 0, "the flat finding must be paid nothing");
+    assert!(pay[0] > 0, "the real one must be paid");
 }

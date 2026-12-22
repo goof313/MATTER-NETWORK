@@ -30,7 +30,7 @@ fn main() {
     println!("{} train rows, {} holdout rows", tr.rows.len(), sc.rows.len());
     println!("{:>8}  {:>10}  {:>10}  {:>8}", "steps", "train", "holdout", "gap");
 
-    for steps in [250u32, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 24_000, 48_000] {
+    for steps in [24_000u32, 48_000, 96_000, 192_000, 384_000, 768_000] {
         let hp = HParams { steps, ..hparams(HP_DEFAULT).unwrap() };
         let mut ph = Vec::new();
         let mut pt = Vec::new();

@@ -31,25 +31,68 @@ pub fn ranks_doubled(v: &[i32]) -> Vec<i64> {
     out
 }
 
-/// Spearman rank correlation, scaled by `SCORE_SCALE`, from the d² formula with
-/// averaged ranks. Under ties this is the usual approximation — which is fine
-/// here, because consensus needs a *defined* rule, not a statistical ideal.
-/// Returns `None` for mismatched or degenerate input.
+/// Integer square root, by Newton's method. Exact, and identical everywhere:
+/// no floating point goes anywhere near a consensus value.
+fn isqrt(n: i128) -> i128 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+/// Spearman rank correlation, scaled by `SCORE_SCALE`, as Pearson correlation
+/// over averaged ranks.
+///
+/// Returns `None` when no correlation is defined, which includes the case where
+/// one side is entirely tied.
+///
+/// This used to be computed from the d² shortcut, `1 - 6Σd²/(n(n²-1))`. That
+/// form is only valid when neither side has ties, and its failure here was not
+/// academic. Given a constant prediction every predicted rank is the mean rank,
+/// and the arithmetic collapses to exactly half of `SCORE_SCALE`: a nano that
+/// emitted one number for every compound scored 0.500, while a swarm genuinely
+/// ranking real held-out compounds scored about 0.243. Findings are paid in
+/// score order, so predicting a constant was not merely allowed, it was twice as
+/// profitable as doing the work — and it costs a miner nothing to produce. A
+/// long enough training run reaches that state on its own.
+///
+/// Pearson over ranks is exact under ties, and a constant prediction now has no
+/// rank variance at all, so it scores `None` and earns nothing.
 pub fn spearman_scaled(pred: &[i32], truth: &[i32]) -> Option<i64> {
     if pred.len() != truth.len() || pred.len() < 2 {
         return None;
     }
     let n = pred.len() as i128;
     let (ra, rb) = (ranks_doubled(pred), ranks_doubled(truth));
-    let mut sum_d2: i128 = 0;
+
+    // Deviations are kept as `n * rank - Σrank` so the means stay exact in
+    // integers. The factor of n appears in the numerator and in both sums under
+    // the square root, so it cancels and the ratio is unchanged.
+    let (sum_a, sum_b) = (ra.iter().map(|&x| x as i128).sum::<i128>(), rb.iter().map(|&x| x as i128).sum::<i128>());
+    let (mut num, mut sa, mut sb) = (0i128, 0i128, 0i128);
     for i in 0..pred.len() {
-        let d = (ra[i] - rb[i]) as i128;
-        sum_d2 += d * d;
+        let da = n * ra[i] as i128 - sum_a;
+        let db = n * rb[i] as i128 - sum_b;
+        num += da * db;
+        sa += da * da;
+        sb += db * db;
     }
-    // rho = 1 - (3 * Σd²_doubled) / (2 n (n² - 1))
-    let num = 3i128 * SCORE_SCALE as i128 * sum_d2;
-    let den = 2i128 * n * (n * n - 1);
-    Some(SCORE_SCALE - (num / den) as i64)
+
+    // Either side flat means there is nothing to correlate against.
+    let (qa, qb) = (isqrt(sa), isqrt(sb));
+    if qa == 0 || qb == 0 {
+        return None;
+    }
+    // The roots are taken separately: sa * sb would overflow 128 bits at the
+    // row counts a real task reaches.
+    let scaled = SCORE_SCALE as i128 * num / (qa * qb);
+    Some(scaled.clamp(-(SCORE_SCALE as i128), SCORE_SCALE as i128) as i64)
 }
 
 /// Indices of the `k` largest values, ties broken by lowest index.

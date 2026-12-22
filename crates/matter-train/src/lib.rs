@@ -279,25 +279,46 @@ pub fn hparams(id: u16) -> Option<HParams> {
         }),
         // Early stopping on held-out rank correlation, plus weight decay.
         //
-        // NOT yet sufficient, and not the default for that reason. It removes
-        // the fixed step count, but on EGFR it still chose a long schedule and
-        // left holdout correlation at 0.07, because no slice taken from
-        // pre-cutoff rows predicts post-cutoff accuracy: medicinal chemistry
-        // arrives in series of near-identical analogues, so a held-out row
-        // nearly always has a close relative in the fit set. Held-out rank
-        // correlation climbed to 0.84 on a random slice and 0.69 on a
-        // date-ordered one while the true holdout fell to 0.05.
+        // This is the schedule that works, and what a task should use — but
+        // only for a task that pools many targets, and the kernel cannot run it
+        // yet (see below).
         //
-        // Separating the slice by Tanimoto distance does track the holdout, but
-        // at a 55% cut only 261 of 2,648 EGFR rows survive as independent — the
-        // measurement that shows this architecture carries roughly sixty
-        // parameters per independent compound.
+        // On a pooled panel of fifteen cancer targets, 47,191 compounds
+        // published before 2017 scored against 43,860 published after, the
+        // swarm reaches 0.317 rank correlation where ranking by molecular size
+        // alone reaches 0.208, with shuffled labels at -0.016. It also beats a
+        // hand-tuned fixed 96,000 steps, which scores 0.280: validation picks a
+        // different length for each nano, and that disagreement is where the
+        // ensemble's advantage comes from.
+        //
+        // On one target it does not work and cannot be made to. EGFR alone
+        // scores 0.100 against a 0.360 size baseline, because a single assay
+        // table is mostly analogue series: at a 55% Tanimoto cut only 261 of
+        // 2,648 EGFR compounds are independent, so the architecture carries
+        // about sixty parameters per independent example. Pooling targets is
+        // not tuning, it is what makes the task learnable at all.
+        //
+        // Two things must follow before this can be the default. The CUDA
+        // kernel implements the fixed-length loop only, so it cannot reproduce
+        // a two-pass validated schedule and would disagree with this reference
+        // on every block. And the validation split is drawn at random, which
+        // works here only because a slice of a pooled panel contains chemistry
+        // from other targets; on a narrow task it would leak through analogues
+        // again.
         HP_EARLY_STOP => Some(HParams {
-            steps: 24_000,
+            // A ceiling, not a target. It has to sit well above the best
+            // schedule or early stopping cannot reach it: at 24,000 this
+            // schedule scored 0.240 on the pooled cancer panel while a fixed
+            // 96,000 scored 0.280, purely because it could not train that long.
+            // It also has to sit above the point where the model falls apart,
+            // so that stopping has something to stop before: past roughly
+            // 384,000 steps the weights saturate and predictions collapse to a
+            // single value.
+            steps: 256_000,
             lr_shift: 9,
             init_range: ONE / 64,
             val_shift: 2,
-            eval_every: 250,
+            eval_every: 4_000,
             decay_shift: 7,
             decay_every: 500,
         }),

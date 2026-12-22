@@ -12,7 +12,7 @@ finding id 9b4fedd6fdb38bd74817b0175cf7d82f5929238da8e70d267737b7ba90918670
 finding claim_key b06f21ab99bdba2ed725e40c69ab0743c53deab6cfc48dd1cdcf88d269a52624
 score perfect spearman 1000000 topk4 4
 score inverted spearman -1000000 topk4 0
-score noisy spearman 129412 topk4 2
+score noisy spearman 129434 topk4 2
 payouts [400000, 200000, 120000, 80000] rollover 200000
 pot seed nonce 0 ae55eec85dbe37cbf9620920ef54cd1d8e49ec50de3adaf57ad59491c0dd6f20
 pot seed nonce 1 5c690da1e6810d838249369464611808913c3dfe0a90bb208e6be9d3d2a9bbbc
