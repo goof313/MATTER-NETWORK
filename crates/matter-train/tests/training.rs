@@ -144,8 +144,27 @@ fn training_on_the_answers_is_caught_by_the_rerun() {
 #[test]
 fn bad_input_is_refused_rather_than_guessed_at() {
     let d = dataset("bad", 50, 1_000_000);
-    assert_eq!(train(&d, &spec_for(&d, "a"), 999, HP_DEFAULT), Err(TrainErr::UnknownArch));
-    assert_eq!(train(&d, &spec_for(&d, "a"), ARCH_FP1024_H16, 999), Err(TrainErr::UnknownHParams));
+
+    // A spec names its own architecture and schedule, so asking for different
+    // ones is a contradiction rather than an instruction. Training either way
+    // returns weights that are not this nano's, which is worse than an error:
+    // it is a wrong answer given confidently. This exact mismatch sent five
+    // working GPUs a FAIL from SWARMTR's self-test.
+    let mut other = spec_for(&d, "a");
+    other.hparam_id = HP_EARLY_STOP;
+    assert_eq!(train(&d, &other, ARCH_FP1024_H16, HP_DEFAULT), Err(TrainErr::SpecMismatch));
+    let mut other = spec_for(&d, "a");
+    other.arch_id = 999;
+    assert_eq!(train(&d, &other, ARCH_FP1024_H16, HP_DEFAULT), Err(TrainErr::SpecMismatch));
+
+    // An architecture or schedule nobody implements is still refused, when the
+    // spec and the arguments agree about it.
+    let mut unknown = spec_for(&d, "a");
+    unknown.arch_id = 999;
+    assert_eq!(train(&d, &unknown, 999, HP_DEFAULT), Err(TrainErr::UnknownArch));
+    let mut unknown = spec_for(&d, "a");
+    unknown.hparam_id = 999;
+    assert_eq!(train(&d, &unknown, ARCH_FP1024_H16, 999), Err(TrainErr::UnknownHParams));
     let empty = Dataset { n_bits: BITS, rows: vec![] };
     let mut spec = spec_for(&d, "a");
     spec.data_hash = empty.hash();

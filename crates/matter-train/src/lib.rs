@@ -404,6 +404,9 @@ impl Weights {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrainErr {
+    /// The spec names a different architecture or schedule from the one asked
+    /// for. Training either way would produce weights that are not this nano's.
+    SpecMismatch,
     UnknownArch,
     UnknownHParams,
     DataHashMismatch,
@@ -417,6 +420,21 @@ pub enum TrainErr {
 /// `data` must be exactly the data the spec declares — the caller checks the
 /// hash, which is what makes the contamination check work.
 pub fn train(data: &Dataset, spec: &NanoSpec, arch_id: u16, hparam_id: u16) -> Result<Weights, TrainErr> {
+    // A nano's spec is its identity, and it already names its architecture and
+    // schedule. Taking them as arguments as well means a caller can ask for a
+    // nano to be trained by parameters other than the ones it declares, and the
+    // old behaviour was to ignore the spec and do as the arguments said — which
+    // returns weights that do not belong to that nano, confidently and with no
+    // error at all.
+    //
+    // That cost a round trip on real mining hardware. SWARMTR's self-test built
+    // a spec naming the validated schedule and then passed the fixed-length one
+    // here, so the "reference" trained a different model from the GPU and five
+    // perfectly good cards were reported as disagreeing with it. A contradiction
+    // between a spec and its arguments is now an error.
+    if spec.arch_id != arch_id || spec.hparam_id != hparam_id {
+        return Err(TrainErr::SpecMismatch);
+    }
     let a = arch(arch_id).ok_or(TrainErr::UnknownArch)?;
     let hp = hparams(hparam_id).ok_or(TrainErr::UnknownHParams)?;
     train_explicit(data, spec, a, hp)
