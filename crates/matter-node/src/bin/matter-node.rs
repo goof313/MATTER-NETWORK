@@ -367,7 +367,7 @@ const ATTEMPTS_PER_ROUND: u64 = 24;
 /// Deliberately does not speak HTTP: signing belongs to whoever holds the key,
 /// and relaying belongs to whoever holds a node. Keeping them apart means a
 /// wallet never needs a node's database, and a node never needs a wallet's key.
-fn send_cmd(dir: &Path, to: &str, amount_matter: &str, nonce: Option<u64>, fee: u64) -> Result<(), String> {
+fn send_cmd(dir: &Path, to: &str, amount_matter: &str, nonce: Option<u64>, fee: Option<u64>) -> Result<(), String> {
     let sk = load_key(dir)?;
     let to = Address::parse(to).map_err(|_| "the recipient is not a matter1 address".to_string())?;
     let whole: u64 = amount_matter
@@ -391,7 +391,22 @@ fn send_cmd(dir: &Path, to: &str, amount_matter: &str, nonce: Option<u64>, fee: 
         }
     };
 
-    let tx = Tx::sign(TxBody { nonce, from: sk.public(), fee, kind: TxKind::Transfer { to, amount } }, &sk);
+    // Block space is priced by the byte, and a post-quantum transfer is about
+    // 5.3 KB. Defaulting to zero would hand the sender a transaction that no
+    // node will accept, so the default is what the rule actually asks for.
+    let body = |fee| TxBody { nonce, from: sk.public(), fee, kind: TxKind::Transfer { to, amount } };
+    let needed = params::min_fee_for(Tx::sign(body(0), &sk).encode().len());
+    let fee = match fee {
+        Some(f) if f < needed => {
+            return Err(format!(
+                "a fee of {f} does not pay for this transaction's {} bytes; {needed} quanta is the minimum",
+                Tx::sign(body(0), &sk).encode().len()
+            ))
+        }
+        Some(f) => f,
+        None => needed,
+    };
+    let tx = Tx::sign(body(fee), &sk);
     let raw = hex(&tx.encode());
     println!("From    {}", sk.address());
     println!("To      {to}");
@@ -828,7 +843,7 @@ fn main() {
                 Err("usage: matter-node send <dir> <matter1address> <amount> [--nonce N] [--fee quanta]".into())
             } else {
                 let nonce = flag("--nonce").and_then(|x| x.parse().ok());
-                let fee = flag("--fee").and_then(|x| x.parse().ok()).unwrap_or(0);
+                let fee = flag("--fee").and_then(|x| x.parse().ok());
                 send_cmd(&d, &to, &amount, nonce, fee)
             }
         }

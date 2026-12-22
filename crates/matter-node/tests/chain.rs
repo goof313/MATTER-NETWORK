@@ -685,3 +685,30 @@ fn a_transaction_must_pay_for_the_space_it_takes() {
     // MATTER to send money.
     assert!(want < params::QUANTA_PER_MATTER / 1_000, "{want} quanta is too much to charge for a transfer");
 }
+
+/// The send command must not hand anybody a transaction no node will take.
+///
+/// Pricing block space made a zero fee invalid, and `send` defaulted to zero —
+/// so it printed a perfectly well-formed transfer, with its hex and a curl line
+/// to relay it, that every node on the network would refuse. Found by running
+/// it rather than by reading it.
+#[test]
+fn the_default_fee_is_one_a_block_will_actually_accept() {
+    let auth = key("auth");
+    let bob = key("bob").address();
+    let probe = tx(&auth, 0, 0, TxKind::Transfer { to: bob, amount: 1 });
+    let needed = params::min_fee_for(probe.encode().len());
+
+    // What send now defaults to must clear the consensus rule exactly.
+    let mut kv = chain();
+    {
+        let mut st = State::new(&mut kv);
+        st.credit(&auth.address(), FUNDED);
+    }
+    let paid = tx(&auth, 0, needed, TxKind::Transfer { to: bob, amount: 1 });
+    assert_eq!(
+        mine(&mut kv, &key("miner").address(), vec![paid]),
+        Ok(()),
+        "the fee send chooses by default has to be one a block accepts"
+    );
+}
