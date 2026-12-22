@@ -73,6 +73,14 @@ pub mod params {
     pub const TASK_SHARE_BPS: u64 = 8000;
     /// Blocks a finding can be challenged for (30 days).
     pub const CHALLENGE_BLOCKS: u64 = 30 * 24 * 60;
+    /// Blocks between a challenge being recorded and the chain settling it.
+    ///
+    /// Settling means every node re-runs the challenged nano for itself, so
+    /// every node needs the task's data first. This delay is the window to
+    /// fetch it: a node that still lacks the data when settlement comes due
+    /// cannot apply the block at all, which is correct but costs it the tip.
+    /// An hour is long enough to pull a dataset over the peer protocol.
+    pub const SETTLE_BLOCKS: u64 = 60;
 
     /// The least a transaction must pay per byte it occupies, in quanta.
     ///

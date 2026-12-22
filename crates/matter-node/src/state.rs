@@ -3,6 +3,7 @@
 use matter_core::codec::Canonical;
 use matter_core::hash::Hash32;
 use matter_core::keys::Address;
+use matter_core::params;
 use matter_core::types::{BookPage, Finding, Target, Task};
 use matter_core::BlockHeader;
 
@@ -288,6 +289,26 @@ impl<K: Kv> State<'_, K> {
         v.extend_from_slice(&be(stake));
         v.extend_from_slice(&be(height));
         self.kv.put(Table::Challenges, finding_id, &v);
+    }
+
+    /// Challenges whose settlement delay has elapsed by `height`, in finding-id
+    /// order so that every node settles the same ones in the same sequence.
+    ///
+    /// Read from the state before a block is applied, so a challenge posted in
+    /// that same block is not settled by it.
+    pub fn challenges_due(&self, height: u64) -> Vec<Hash32> {
+        let mut out: Vec<Hash32> = self
+            .kv
+            .scan(Table::Challenges, b"")
+            .into_iter()
+            .filter(|(_, v)| {
+                v.len() == 48
+                    && u64::from_be_bytes(v[40..48].try_into().unwrap()).saturating_add(params::SETTLE_BLOCKS) <= height
+            })
+            .filter_map(|(k, _)| k.try_into().ok())
+            .collect();
+        out.sort_unstable();
+        out
     }
 
     pub fn clear_challenge(&mut self, finding_id: &Hash32) {

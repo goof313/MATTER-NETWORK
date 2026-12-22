@@ -29,6 +29,10 @@ pub const CHALLENGE_SETTLE_DELAY: u64 = 10;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ChainErr {
+    /// A challenge came due and this node could not re-run the finding, so it
+    /// cannot know what the rest of the network will settle. Applying the block
+    /// anyway would fork it off quietly, which is worse than falling behind.
+    CannotSettle(&'static str),
     /// The block does not build on this node's tip.
     NotOnTip {
         expected_prev: Hash32,

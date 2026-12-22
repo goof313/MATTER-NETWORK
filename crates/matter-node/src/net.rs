@@ -18,7 +18,7 @@ use matter_core::{Block, BlockHeader, Tx};
 use matter_p2p::chain::{ChainView, Reject};
 use matter_train::{train, Dataset};
 
-use crate::chain::{apply_block, ChainErr};
+use crate::chain::{apply_block, settle_with, ChainErr, Verdict};
 use crate::{apply_writes, Kv, Overlay, State};
 
 /// Everything needed to begin mining the next block.
@@ -85,6 +85,18 @@ impl Datasets {
         }
         self.cache.insert(*h, Arc::new(d));
         true
+    }
+
+    /// Drop a dataset from this node, cache and file alike.
+    ///
+    /// The idle dataset is never dropped: every node must always be able to
+    /// train when no task is open.
+    pub fn forget(&mut self, h: &Hash32) {
+        if *h == matter_train::synth::idle().hash() {
+            return;
+        }
+        self.cache.remove(h);
+        std::fs::remove_file(self.dir.join(format!("{}.csv", hex(h)))).ok();
     }
 
     pub fn has(&self, h: &Hash32) -> bool {
@@ -254,15 +266,73 @@ impl<K: Kv> NodeChain<K> {
 
     /// Apply a block atomically: into an overlay first, committed only if every
     /// rule passed, so a rejected block leaves nothing behind.
+    /// Re-run a challenged finding from the data it declared, and say whether
+    /// what it claimed comes back.
+    ///
+    /// This is the verification `SubmitNano` deliberately skips. Checking every
+    /// submission would mean retraining every one, so the chain takes a finding
+    /// on trust and lets anyone stake against it; this is where that stake is
+    /// decided. A miner can otherwise submit predictions it never trained for —
+    /// copied from a rival, or fitted to a holdout it guessed — and keep the
+    /// payout, because nothing ever looks.
+    ///
+    /// Deterministic on purpose: fixed-point training from a 104-byte seed, so
+    /// every node re-running this gets the same weights and the same answer.
+    /// There is no vote and no reporter to trust.
+    fn verdict_for(&mut self, finding_id: &Hash32) -> Option<Verdict> {
+        // Read what the re-run needs, then let go of the store: the datasets
+        // live beside it and both cannot be borrowed at once.
+        let (f, task) = {
+            let st = State::new(&mut self.kv);
+            let f = st.finding_by_id(finding_id)?;
+            let page = st.page(finding_id)?;
+            // The task, found by the id the page records. Tasks are kept by
+            // epoch, so this walks back from the finding's accepted block.
+            let task = (0..=page.accepted_block / params::EPOCH_BLOCKS)
+                .rev()
+                .find_map(|e| st.task(e).filter(|t| t.id() == page.task_id))?;
+            (f, task)
+        };
+        let train_rows = self.datasets.get(&task.dataset_hash)?;
+        let scored = self.datasets.get(&task.scored_hash)?;
+
+        let w = train(&train_rows, &f.nano, f.nano.arch_id, f.nano.hparam_id).ok()?;
+        // Both halves have to hold: genuine weights with invented predictions is
+        // still a fabrication, and checking only the weights would miss it.
+        let reproduces = w.hash() == f.weights_hash
+            && f.predictions.len() == scored.rows.len()
+            && scored.rows.iter().zip(&f.predictions).all(|(r, p)| w.predict(&r.bits) == *p);
+        Some(Verdict { finding_id: *finding_id, reproduces })
+    }
+
     fn apply(&mut self, b: &Block, recomputed: &Hash32) -> Result<(), ChainErr> {
         // The overlay borrows the store, so the writes are taken out of it
         // before the store is mutated: that is what ends the borrow, and it is
         // also what makes the block all-or-nothing.
+        // Challenges coming due with this block, decided from the state before
+        // it: a challenge posted in this very block does not settle in it.
+        //
+        // The re-runs happen out here because the overlay borrows the store and
+        // because `apply_block` cannot train; a verdict that cannot be reached
+        // fails the whole block rather than being skipped, since a node that
+        // settled a different set from its peers would silently fork.
+        let due = State::new(&mut self.kv).challenges_due(b.header.height);
+        let mut verdicts = Vec::with_capacity(due.len());
+        for id in &due {
+            match self.verdict_for(id) {
+                Some(v) => verdicts.push(v),
+                None => return Err(ChainErr::CannotSettle(
+                    "a challenged finding came due and this node cannot re-run it",
+                )),
+            }
+        }
+
         let (result, writes) = {
             let mut ov = Overlay::new(&self.kv);
             let mut st = State::new(&mut ov);
             let r = apply_block(&mut st, b, recomputed, now());
             if r.is_ok() {
+                settle_with(&mut st, &verdicts);
                 st.put_body(&b.id(), &b.encode());
                 (r, Some(ov.into_writes()))
             } else {
