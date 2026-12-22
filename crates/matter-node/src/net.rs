@@ -80,7 +80,7 @@ const MEMPOOL_NONCE_LOOKAHEAD: u64 = 16;
 
 /// How far ahead of our clock a block may be timestamped is a consensus rule in
 /// `apply_block`; this is just the node's own clock.
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -188,6 +188,68 @@ impl<K: Kv> NodeChain<K> {
             apply_writes(&mut self.kv, w);
         }
         result
+    }
+
+    /// Choose the transactions to put in the next block.
+    ///
+    /// Without this a miner builds empty blocks, and the mempool fills up and
+    /// never drains: transactions are accepted, gossiped to every peer, and
+    /// then sit there for ever because nothing ever puts them in a block. No
+    /// transfer can confirm, so no balance can ever change.
+    ///
+    /// Admission into the mempool only checks the signature and that the nonce
+    /// is not already spent, because nothing else can be judged until the state
+    /// a transaction will apply to is known. So each candidate is applied here
+    /// for real, against an overlay of the current state, and kept only if it
+    /// succeeds. One that fails is left in the mempool rather than dropped: it
+    /// may well apply against a later block, as a transfer short of funds does
+    /// once its sender is paid.
+    ///
+    /// Order is by sender and then nonce, so a sender's transactions go in in
+    /// sequence, and by id to break ties. The mempool is a hash map, whose
+    /// iteration order differs between nodes and between runs; block contents
+    /// must not.
+    pub fn select_txs(&mut self, height: u64, epoch: u64) -> Vec<Tx> {
+        let mut cand: Vec<Tx> = self.mempool.values().cloned().collect();
+        cand.sort_by_key(|t| (t.sender(), t.body.nonce, t.id()));
+
+        // apply_tx reads only the height and epoch off the header, so the roots
+        // can stay empty: they are computed from whatever this returns.
+        let probe = BlockHeader {
+            version: 1,
+            prev: [0u8; 32],
+            height,
+            time_unix: 0,
+            epoch,
+            task_id: [0u8; 32],
+            miner: matter_core::keys::Address([0u8; 32]),
+            nonce: 0,
+            nano: NanoSpec {
+                task_id: [0u8; 32],
+                seed: [0u8; 32],
+                arch_id: 0,
+                hparam_id: 0,
+                data_hash: [0u8; 32],
+                code_version: matter_core::types::TRAINER_CODE_VERSION,
+            },
+            weights_hash: [0u8; 32],
+            tx_root: [0u8; 32],
+            swarm_root: [0u8; 32],
+            target: [0u8; 32],
+        };
+
+        let mut chosen = Vec::new();
+        let mut trial = Overlay::new(&self.kv);
+        let mut st = State::new(&mut trial);
+        for t in cand {
+            if chosen.len() >= params::MAX_TXS_PER_BLOCK {
+                break;
+            }
+            if crate::chain::apply_tx(&mut st, &t, &probe).is_ok() {
+                chosen.push(t);
+            }
+        }
+        chosen
     }
 
     /// Apply a block this node mined itself.

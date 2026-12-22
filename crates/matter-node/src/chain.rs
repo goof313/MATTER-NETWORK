@@ -213,7 +213,7 @@ pub fn apply_block<K: Kv>(
 }
 
 /// Apply one transaction, returning its fee.
-fn apply_tx<K: Kv>(st: &mut State<K>, tx: &Tx, h: &BlockHeader) -> Result<u64, TxErr> {
+pub(crate) fn apply_tx<K: Kv>(st: &mut State<K>, tx: &Tx, h: &BlockHeader) -> Result<u64, TxErr> {
     tx.verify().map_err(|_| TxErr::BadSignature)?;
     let from = tx.sender();
     let acc = st.account(&from);

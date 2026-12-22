@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use matter_core::block::pot_seed;
+use matter_core::codec::Canonical;
 
 use matter_core::hash::{tagged, Hash32};
 use matter_core::keys::SecretKey;
@@ -42,6 +43,17 @@ fn make_chain(dir: &std::path::Path, data: &Dataset, authority: &SecretKey) -> N
 /// Mine one real block onto `chain`: train nanos until one's weights hash beats
 /// the target, exactly as the miner does.
 fn mine(chain: &mut NodeChain<DiskKv>, data: &Dataset, miner: &SecretKey, height: u64, prev: Hash32) -> Block {
+    mine_with(chain, data, miner, height, prev, vec![])
+}
+
+fn mine_with(
+    chain: &mut NodeChain<DiskKv>,
+    data: &Dataset,
+    miner: &SecretKey,
+    height: u64,
+    prev: Hash32,
+    txs: Vec<matter_core::Tx>,
+) -> Block {
     // A fresh chain sits at the difficulty floor; the companion test below
     // checks that assumption rather than leaving it implied.
     let target = target_from_difficulty(1);
@@ -70,11 +82,11 @@ fn mine(chain: &mut NodeChain<DiskKv>, data: &Dataset, miner: &SecretKey, height
             nonce,
             nano: spec,
             weights_hash: wh,
-            tx_root: matter_core::tx_root(&[]),
+            tx_root: matter_core::tx_root(&txs),
             swarm_root: matter_core::swarm_root(&[]),
             target,
         };
-        let b = Block { header, txs: vec![], swarm: vec![] };
+        let b = Block { header, txs, swarm: vec![] };
         chain.accept_own(&b, &wh).expect("own block applies");
         return b;
     }
@@ -148,4 +160,57 @@ fn difficulty_is_read_from_the_chain_not_assumed() {
     }
     assert_eq!(required_difficulty(&State::new(&mut kv), 1), 1);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+
+/// The chain has to be able to move money, and for a long while it could not.
+///
+/// Transactions were admitted to the mempool and gossiped to every peer, but
+/// the mining loop built each block with an empty transaction list, so nothing
+/// ever left the mempool and no balance ever changed. Every test passed
+/// throughout, because each one handed its transactions to `apply_block`
+/// directly and so never asked a miner to choose any. This one goes through
+/// the path a wallet actually uses: submit, then mine, then read the balance.
+#[test]
+fn a_submitted_transfer_is_picked_up_by_a_miner_and_confirms() {
+    let dir = tmp("confirm");
+    let data = matter_train::synth::dataset([3u8; 32], 300, NOW + 86_400);
+    let authority = SecretKey::from_seed(tagged("MATTER/TEST", &[b"authority"]));
+    let bob = SecretKey::from_seed(tagged("MATTER/TEST", &[b"bob"]));
+    let mut chain = make_chain(&dir, &data, &authority);
+
+    let funded = chain.state().account(&authority.address()).balance;
+    assert!(funded > 0, "the genesis faucet should have funded the authority");
+
+    let amount = funded / 4;
+    let fee = 0u64;
+    let t = matter_core::Tx::sign(
+        matter_core::TxBody {
+            nonce: 0,
+            from: authority.public(),
+            fee,
+            kind: matter_core::TxKind::Transfer { to: bob.address(), amount },
+        },
+        &authority,
+    );
+    let tx_id = t.id();
+
+    // 1. the wallet submits it
+    matter_p2p::ChainView::accept_tx(&mut chain, t).expect("the transfer is admitted");
+    assert_eq!(chain.mempool().len(), 1, "it should be waiting in the mempool");
+
+    // 2. a miner chooses what to put in the next block
+    let chosen = chain.select_txs(1, 0);
+    assert_eq!(chosen.len(), 1, "a miner must pick the waiting transfer up");
+    assert_eq!(chosen[0].id(), tx_id);
+
+    // 3. and mines it
+    let (prev, _) = matter_p2p::ChainView::tip(&chain);
+    mine_with(&mut chain, &data, &authority, 1, prev, chosen);
+
+    // 4. the money has moved, and the transaction is no longer pending
+    let bal = chain.state().account(&bob.address()).balance;
+    let pending = chain.mempool().len();
+    assert_eq!(bal, amount, "bob should have been paid by the confirmed block");
+    assert_eq!(pending, 0, "a confirmed transaction must leave the mempool");
 }

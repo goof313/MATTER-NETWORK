@@ -521,6 +521,11 @@ async fn mine_loop(svc: Arc<Service<NodeChain<DiskKv>>>, sk: SecretKey, datasets
         let found = tokio::task::spawn_blocking({
             let (prev, task_id, data_hash, target) = (work.prev, work.task_id, work.data_hash, work.target);
             move || {
+                // Every nano trained on the way to a block is a trained model,
+                // and the point of the design is that they go to work on the
+                // open target once the block confirms. So the round keeps them
+                // and the winning block carries them.
+                let mut trained: Vec<NanoSpec> = Vec::new();
                 for nonce in start..start + ATTEMPTS_PER_ROUND {
                     let spec = NanoSpec {
                         task_id,
@@ -533,7 +538,12 @@ async fn mine_loop(svc: Arc<Service<NodeChain<DiskKv>>>, sk: SecretKey, datasets
                     let Ok(w) = train(&data, &spec, ARCH_FP1024_H16, HP_DEFAULT) else { return None };
                     let wh = w.hash();
                     if matter_core::block::meets_target(&wh, &target) {
-                        return Some((spec, wh, nonce));
+                        return Some((spec, wh, nonce, trained));
+                    }
+                    // The winner travels in the header, so it is not repeated
+                    // here; the rest are the swarm.
+                    if trained.len() < params::MAX_SWARM_PER_BLOCK {
+                        trained.push(spec);
                     }
                 }
                 None
@@ -541,7 +551,14 @@ async fn mine_loop(svc: Arc<Service<NodeChain<DiskKv>>>, sk: SecretKey, datasets
         })
         .await;
 
-        let Ok(Some((nano, weights_hash, nonce))) = found else { continue };
+        let Ok(Some((nano, weights_hash, nonce, swarm))) = found else { continue };
+
+        // Transactions waiting in the mempool. Without these the chain produces
+        // blocks for ever and no balance ever changes.
+        let txs = svc
+            .with_chain(move |c| c.select_txs(work.height, work.height / params::EPOCH_BLOCKS))
+            .await
+            .unwrap_or_default();
 
         let header = BlockHeader {
             version: 1,
@@ -554,11 +571,11 @@ async fn mine_loop(svc: Arc<Service<NodeChain<DiskKv>>>, sk: SecretKey, datasets
             nonce,
             nano,
             weights_hash,
-            tx_root: matter_core::tx_root(&[]),
-            swarm_root: matter_core::swarm_root(&[]),
+            tx_root: matter_core::tx_root(&txs),
+            swarm_root: matter_core::swarm_root(&swarm),
             target: work.target,
         };
-        let block = Block { header, txs: vec![], swarm: vec![] };
+        let block = Block { header, txs, swarm };
         let (id, height) = (block.id(), block.header.height);
 
         // Through the service, so the block is applied in the same place as
@@ -692,7 +709,9 @@ async fn run(
     std::fs::create_dir_all(&ds_dir).ok();
     // One copy for the chain's own verification, one for the miner.
     let datasets = Datasets::new(ds_dir.clone(), matter_train::synth::BITS);
-    let mining_datasets = Arc::new(Mutex::new(Datasets::new(ds_dir, matter_train::synth::BITS)));
+    // Shared: the mining loop trains with it, and the RPC needs it to verify a
+    // nonce submitted by an external GPU miner.
+    let shared_datasets = Arc::new(Mutex::new(Datasets::new(ds_dir, matter_train::synth::BITS)));
     let chain = NodeChain::new(kv, datasets).ok_or("this chain has no genesis block")?;
     let (tip, height) = ChainView::tip(&chain);
     println!("Starting at height {height}, tip {}", hex(&tip));
@@ -716,13 +735,13 @@ async fn run(
     if mining {
         let sk = load_key(dir)?;
         println!("Mining to {}", sk.address());
-        tokio::spawn(mine_loop(svc.clone(), sk, mining_datasets));
+        tokio::spawn(mine_loop(svc.clone(), sk, shared_datasets.clone()));
     }
     let best: Arc<Mutex<Option<Assessment>>> = Arc::new(Mutex::new(None));
     if let Some(addr) = rpc {
-        let (svc2, best2) = (svc.clone(), best.clone());
+        let (svc2, best2, ds2) = (svc.clone(), best.clone(), shared_datasets.clone());
         tokio::spawn(async move {
-            if let Err(e) = matter_node::rpc::serve(addr, svc2, best2).await {
+            if let Err(e) = matter_node::rpc::serve(addr, svc2, best2, ds2).await {
                 eprintln!("RPC stopped: {e}");
             }
         });

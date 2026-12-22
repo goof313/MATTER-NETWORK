@@ -84,7 +84,11 @@ async fn start(name: &str) -> (SocketAddr, SecretKey, std::path::PathBuf) {
     let rpc = probe.local_addr().unwrap();
     drop(probe);
     let best = Arc::new(Mutex::new(None));
-    tokio::spawn(matter_node::rpc::serve(rpc, svc, best));
+    // The RPC verifies a submitted nonce by re-training it, so it needs the
+    // same datasets the miner used.
+    let mut rpc_ds = Datasets::new(dir.join("datasets"), matter_train::synth::BITS);
+    rpc_ds.insert(matter_train::synth::idle());
+    tokio::spawn(matter_node::rpc::serve(rpc, svc, best, Arc::new(Mutex::new(rpc_ds))));
     // Give the listener a moment to come up.
     tokio::time::sleep(Duration::from_millis(200)).await;
     (rpc, sk, dir)
@@ -180,5 +184,89 @@ async fn bad_input_gets_a_message_rather_than_a_crash() {
     // And the node is still answering afterwards.
     let (code, _) = request(rpc, "GET", "/v1/status", None).await;
     assert_eq!(code, 200, "still serving after bad input");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A GPU miner has to be able to submit what it finds.
+///
+/// `/v1/submit` takes a whole block, which mining hardware cannot build: it has
+/// no mempool and no view of the open task. Before `/v1/submit-work` existed a
+/// miner could be given work, do it, and then have nowhere to send the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gpu_miner_can_submit_a_nonce_and_get_a_block() {
+    use matter_core::block::{meets_target, pot_seed};
+    use matter_core::types::NanoSpec;
+    use matter_train::{train, ARCH_FP1024_H16, HP_DEFAULT};
+
+    let (rpc, sk, dir) = start("submitwork").await;
+    let miner = sk.address();
+
+    let (code, body) = request(rpc, "GET", "/v1/work", None).await;
+    assert_eq!(code, 200, "{body}");
+    let prev = field(&body, "prev").expect("work carries a parent").to_string();
+    let target_hex = field(&body, "target").expect("and a target").to_string();
+    let prev_h: matter_core::hash::Hash32 =
+        matter_core::hash::unhex(&prev).unwrap().try_into().unwrap();
+    let target: matter_core::hash::Hash32 =
+        matter_core::hash::unhex(&target_hex).unwrap().try_into().unwrap();
+
+    // Do the work the node just handed out, exactly as a rig would.
+    let data = matter_train::synth::idle();
+    let mut winner = None;
+    for nonce in 0u64..200_000 {
+        let spec = NanoSpec {
+            task_id: [0u8; 32],
+            seed: pot_seed(&prev_h, &miner, nonce, &[0u8; 32]),
+            arch_id: ARCH_FP1024_H16,
+            hparam_id: HP_DEFAULT,
+            data_hash: data.hash(),
+            code_version: matter_core::types::TRAINER_CODE_VERSION,
+        };
+        let w = train(&data, &spec, ARCH_FP1024_H16, HP_DEFAULT).unwrap();
+        if meets_target(&w.hash(), &target) {
+            winner = Some(nonce);
+            break;
+        }
+    }
+    let nonce = winner.expect("a block at the difficulty floor");
+
+    // Note on what is not asserted here: a fresh chain sits at the difficulty
+    // floor, where the target is every bit set and so every hash meets it.
+    // There is therefore no nonce at this height that the target check could
+    // reject, and a test that mined to a real difficulty would take far too
+    // long. The target check itself is exercised by the chain tests, which
+    // build headers at a chosen difficulty directly.
+
+    // A miner address that is not an address is refused before any work is done.
+    let nonsense = format!(
+        "{{\"nonce\":{},\"miner\":\"matter1notarealaddress\",\"prev\":\"{}\"}}",
+        nonce, prev
+    );
+    let (code, body) = request(rpc, "POST", "/v1/submit-work", Some(&nonsense)).await;
+    assert_eq!(code, 400, "{body}");
+    assert!(body.contains("MATTER address"), "the error should name the problem: {body}");
+
+    // Work for a parent the chain has left behind is refused as stale, not
+    // mined onto the wrong tip.
+    let stale = format!(
+        "{{\"nonce\":{},\"miner\":\"{}\",\"prev\":\"{}\"}}",
+        nonce,
+        miner,
+        "11".repeat(32)
+    );
+    let (code, body) = request(rpc, "POST", "/v1/submit-work", Some(&stale)).await;
+    assert_eq!(code, 400, "{body}");
+    assert!(body.contains("stale"), "the error should say the work is stale: {body}");
+
+    // And the real one is accepted and becomes the tip.
+    let good = format!("{{\"nonce\":{},\"miner\":\"{}\",\"prev\":\"{}\"}}", nonce, miner, prev);
+    let (code, body) = request(rpc, "POST", "/v1/submit-work", Some(&good)).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(field(&body, "accepted"), Some("true"), "{body}");
+    assert_eq!(field(&body, "height"), Some("1"), "{body}");
+
+    let (_, body) = request(rpc, "GET", "/v1/status", None).await;
+    assert_eq!(field(&body, "height"), Some("1"), "the chain should have grown: {body}");
+
     std::fs::remove_dir_all(&dir).ok();
 }

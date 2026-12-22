@@ -39,6 +39,10 @@ pub struct Api {
     svc: Svc,
     /// The swarm's current best finding, as the background pass last left it.
     best: Arc<Mutex<Option<Assessment>>>,
+    /// Needed to re-train a submitted nano. Verification is one training, which
+    /// is the whole point of Proof of Training: a miner may try millions, a
+    /// verifier repeats exactly one.
+    datasets: Arc<Mutex<crate::Datasets>>,
 }
 
 /// An error the caller can act on, rather than a bare status code.
@@ -60,7 +64,7 @@ fn bad(msg: impl Into<String>) -> ApiErr {
 
 type ApiResult = Result<Json<Value>, ApiErr>;
 
-pub fn router(svc: Svc, best: Arc<Mutex<Option<Assessment>>>) -> Router {
+pub fn router(svc: Svc, best: Arc<Mutex<Option<Assessment>>>, datasets: Arc<Mutex<crate::Datasets>>) -> Router {
     Router::new()
         .route("/v1/status", get(status))
         .route("/v1/task", get(task))
@@ -70,13 +74,19 @@ pub fn router(svc: Svc, best: Arc<Mutex<Option<Assessment>>>) -> Router {
         .route("/v1/tx", post(submit_tx))
         .route("/v1/work", get(work))
         .route("/v1/submit", post(submit_block))
-        .with_state(Api { svc, best })
+        .route("/v1/submit-work", post(submit_work))
+        .with_state(Api { svc, best, datasets })
 }
 
 /// Serve until the process ends.
-pub async fn serve(addr: SocketAddr, svc: Svc, best: Arc<Mutex<Option<Assessment>>>) -> std::io::Result<()> {
+pub async fn serve(
+    addr: SocketAddr,
+    svc: Svc,
+    best: Arc<Mutex<Option<Assessment>>>,
+    datasets: Arc<Mutex<crate::Datasets>>,
+) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(svc, best)).await
+    axum::serve(listener, router(svc, best, datasets)).await
 }
 
 /// The website is served from somewhere else, so browsers need to be told this
@@ -295,3 +305,119 @@ pub fn with_cors(app: Router) -> Router {
 const _: () = {
     assert!(std::mem::size_of::<Hash32>() == 32);
 };
+
+
+/// What a GPU miner sends back when it finds a nano whose weights beat the
+/// target.
+#[derive(serde::Deserialize)]
+struct WorkFound {
+    /// The nonce that won.
+    nonce: u64,
+    /// Where the reward goes. The miner chooses this, and it is bound into the
+    /// nano's seed, so a block cannot be re-pointed at another address without
+    /// redoing all of the work.
+    miner: String,
+    /// The parent the miner was working on, so stale work is refused rather
+    /// than silently mined onto the wrong tip.
+    prev: String,
+}
+
+/// Submit a winning nonce and let this node build the block around it.
+///
+/// `/v1/submit` takes a whole block, which an external miner cannot assemble:
+/// it would need this node's mempool, its view of the open task and its swarm.
+/// Mining hardware should not have to be a node as well, so it sends the one
+/// thing only it has — the nonce — and the block is built here, against the
+/// mempool this node already holds.
+///
+/// Trust comes from re-training. The nano's seed is fixed by the parent, the
+/// miner's address, the nonce and the task, so there is exactly one nano this
+/// submission can mean, and this node trains it to see whether its weights
+/// really do beat the target. A forged submission costs the sender nothing and
+/// gains them nothing.
+async fn submit_work(State(api): State<Api>, Json(body): Json<WorkFound>) -> ApiResult {
+    use matter_core::block::{meets_target, pot_seed};
+    use matter_core::types::NanoSpec;
+    use matter_train::ARCH_FP1024_H16;
+    use matter_train::HP_DEFAULT;
+
+    let miner = Address::parse(&body.miner).map_err(|_| bad("that is not a MATTER address"))?;
+    let prev: Hash32 = unhex(&body.prev)
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| bad("prev must be a 32-byte hex hash"))?;
+
+    let work = api.svc.with_chain(|c| c.mining_work()).await.ok_or_else(gone)?;
+    if work.prev != prev {
+        return Err(bad(format!(
+            "that work is stale: the chain has moved to {}. Fetch /v1/work again.",
+            hex(&work.prev)
+        )));
+    }
+
+    let data = {
+        let mut ds = api.datasets.lock().expect("datasets");
+        ds.get(&work.data_hash)
+    }
+    .ok_or_else(|| bad("this node does not hold the dataset for the open task"))?;
+
+    let spec = NanoSpec {
+        task_id: work.task_id,
+        seed: pot_seed(&work.prev, &miner, body.nonce, &work.task_id),
+        arch_id: ARCH_FP1024_H16,
+        hparam_id: HP_DEFAULT,
+        data_hash: work.data_hash,
+        code_version: matter_core::types::TRAINER_CODE_VERSION,
+    };
+
+    // One training, off the async executor: it is milliseconds of solid CPU and
+    // must not stall every other request.
+    let spec_for_train = spec;
+    let weights_hash = tokio::task::spawn_blocking(move || {
+        matter_train::train(&data, &spec_for_train, ARCH_FP1024_H16, HP_DEFAULT).map(|w| w.hash())
+    })
+    .await
+    .map_err(|_| bad("verification did not finish"))?
+    .map_err(|e| bad(format!("that nano does not train: {e:?}")))?;
+
+    if !meets_target(&weights_hash, &work.target) {
+        return Err(bad("those weights do not meet the target"));
+    }
+
+    let txs = api
+        .svc
+        .with_chain(move |c| c.select_txs(work.height, work.height / params::EPOCH_BLOCKS))
+        .await
+        .unwrap_or_default();
+
+    let header = matter_core::BlockHeader {
+        version: 1,
+        prev: work.prev,
+        height: work.height,
+        time_unix: crate::net::now().max(work.earliest_time),
+        epoch: work.height / params::EPOCH_BLOCKS,
+        task_id: work.task_id,
+        miner,
+        nonce: body.nonce,
+        nano: spec,
+        weights_hash,
+        tx_root: matter_core::tx_root(&txs),
+        swarm_root: matter_core::swarm_root(&[]),
+        target: work.target,
+    };
+    let block = Block { header, txs, swarm: vec![] };
+    let id = block.id();
+    let height = block.header.height;
+
+    let accepted = api
+        .svc
+        .with_chain(move |c| c.accept_own(&block, &weights_hash))
+        .await
+        .ok_or_else(gone)?;
+    match accepted {
+        Ok(()) => {
+            api.svc.announce_block(id).await;
+            Ok(Json(json!({ "accepted": true, "id": hex(&id), "height": height })))
+        }
+        Err(e) => Err(bad(format!("{e:?}"))),
+    }
+}
