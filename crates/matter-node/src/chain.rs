@@ -434,7 +434,7 @@ pub fn genesis_header(authority: &Address) -> BlockHeader {
             arch_id: matter_train::ARCH_FP1024_H16,
             hparam_id: matter_train::HP_DEFAULT,
             data_hash: [0u8; 32],
-            code_version: 1,
+            code_version: matter_core::types::TRAINER_CODE_VERSION,
         },
         weights_hash: tagged("MATTER/GENESIS/W", &[&authority.0]),
         tx_root: matter_core::tx_root(&[]),

@@ -202,7 +202,7 @@ fn mine_block(
             arch_id: ARCH_FP1024_H16,
             hparam_id: HP_DEFAULT,
             data_hash: data.hash(),
-            code_version: 1,
+            code_version: matter_core::types::TRAINER_CODE_VERSION,
         };
         let w = train(data, &spec, ARCH_FP1024_H16, HP_DEFAULT).map_err(|e| format!("{e:?}"))?;
         let wh = w.hash();
@@ -319,7 +319,7 @@ fn demo(dir: &Path) -> Result<(), String> {
             arch_id: ARCH_FP1024_H16,
             hparam_id: HP_DEFAULT,
             data_hash: train_set.hash(),
-            code_version: 1,
+            code_version: matter_core::types::TRAINER_CODE_VERSION,
         };
         let t = Instant::now();
         let w = train(&train_set, &spec, ARCH_FP1024_H16, HP_DEFAULT).map_err(|e| format!("{e:?}"))?;
@@ -528,7 +528,7 @@ async fn mine_loop(svc: Arc<Service<NodeChain<DiskKv>>>, sk: SecretKey, datasets
                         arch_id: ARCH_FP1024_H16,
                         hparam_id: HP_DEFAULT,
                         data_hash,
-                        code_version: 1,
+                        code_version: matter_core::types::TRAINER_CODE_VERSION,
                     };
                     let Ok(w) = train(&data, &spec, ARCH_FP1024_H16, HP_DEFAULT) else { return None };
                     let wh = w.hash();

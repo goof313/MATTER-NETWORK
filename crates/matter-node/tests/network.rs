@@ -52,7 +52,7 @@ fn mine(chain: &mut NodeChain<DiskKv>, data: &Dataset, miner: &SecretKey, height
             arch_id: ARCH_FP1024_H16,
             hparam_id: HP_DEFAULT,
             data_hash: data.hash(),
-            code_version: 1,
+            code_version: matter_core::types::TRAINER_CODE_VERSION,
         };
         let w = train(data, &spec, ARCH_FP1024_H16, HP_DEFAULT).unwrap();
         let wh = w.hash();

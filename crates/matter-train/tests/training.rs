@@ -41,7 +41,7 @@ fn spec_for(data: &Dataset, s: &str) -> NanoSpec {
         arch_id: ARCH_FP1024_H16,
         hparam_id: HP_DEFAULT,
         data_hash: data.hash(),
-        code_version: 1,
+        code_version: matter_core::types::TRAINER_CODE_VERSION,
     }
 }
 
@@ -273,7 +273,7 @@ fn the_idle_dataset_is_the_same_on_every_node() {
         arch_id: matter_train::ARCH_FP1024_H16,
         hparam_id: matter_train::HP_DEFAULT,
         data_hash: a.hash(),
-        code_version: 1,
+        code_version: matter_core::types::TRAINER_CODE_VERSION,
     };
     let w1 = matter_train::train(&a, &spec, matter_train::ARCH_FP1024_H16, matter_train::HP_DEFAULT).unwrap();
     let w2 = matter_train::train(&b, &spec, matter_train::ARCH_FP1024_H16, matter_train::HP_DEFAULT).unwrap();

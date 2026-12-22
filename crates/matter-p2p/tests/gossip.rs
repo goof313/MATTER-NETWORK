@@ -44,7 +44,7 @@ fn header(height: u64, prev: Hash32) -> BlockHeader {
             arch_id: 1,
             hparam_id: 1,
             data_hash: [0u8; 32],
-            code_version: 1,
+            code_version: matter_core::types::TRAINER_CODE_VERSION,
         },
         weights_hash: tagged("TEST/W", &[&height.to_be_bytes()]),
         tx_root: [0u8; 32],

@@ -99,6 +99,9 @@ pub enum BlockErr {
     AboveTarget,
     /// The target does not match what the chain's retarget rule requires.
     WrongTarget,
+    /// The nano was trained by a version of the trainer this node cannot
+    /// reproduce, so its weights hash can never be expected to match.
+    UnknownCodeVersion,
 }
 
 /// Check a block's proof of training. `recomputed` is the weights hash a verifier
@@ -110,6 +113,11 @@ pub fn check_pot(h: &BlockHeader, recomputed: &Hash32, required_target: &Hash32)
     }
     if h.nano.task_id != h.task_id {
         return Err(BlockErr::WrongTask);
+    }
+    // Checked before the weights, so an upgrade mismatch reads as an upgrade
+    // mismatch rather than as a forged proof.
+    if h.nano.code_version != crate::types::TRAINER_CODE_VERSION {
+        return Err(BlockErr::UnknownCodeVersion);
     }
     if &h.target != required_target {
         return Err(BlockErr::WrongTarget);

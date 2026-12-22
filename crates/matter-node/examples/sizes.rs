@@ -17,7 +17,7 @@ fn main() {
         arch_id: ARCH_FP1024_H16,
         hparam_id: HP_DEFAULT,
         data_hash: [3u8; 32],
-        code_version: 1,
+        code_version: matter_core::types::TRAINER_CODE_VERSION,
     };
 
     let header = BlockHeader {

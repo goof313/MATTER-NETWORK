@@ -71,7 +71,7 @@ fn block_on(kv: &mut MemKv, miner: &Address, txs: Vec<Tx>, swarm: Vec<NanoSpec>)
         arch_id: 1,
         hparam_id: 1,
         data_hash: seed("data"),
-        code_version: 1,
+        code_version: matter_core::types::TRAINER_CODE_VERSION,
     };
     // Any hash meets difficulty 1; a real miner searches for one that does.
     let weights_hash = tagged("MATTER/TESTW", &[&height.to_be_bytes()]);
@@ -335,7 +335,7 @@ fn finding_for(task: &Task, s: &str, miner: Address, preds: Vec<i32>) -> Finding
             arch_id: 1,
             hparam_id: 1,
             data_hash: task.dataset_hash,
-            code_version: 1,
+            code_version: matter_core::types::TRAINER_CODE_VERSION,
         },
         miner,
         predictions: preds,

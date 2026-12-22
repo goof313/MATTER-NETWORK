@@ -41,7 +41,7 @@ fn demo_task(train: &Dataset, cutoff: u64, proposer: Address) -> Task {
 }
 
 fn nano_for(task_id: Hash32, s: [u8; 32], data_hash: Hash32) -> NanoSpec {
-    NanoSpec { task_id, seed: s, arch_id: ARCH_FP1024_H16, hparam_id: HP_DEFAULT, data_hash, code_version: 1 }
+    NanoSpec { task_id, seed: s, arch_id: ARCH_FP1024_H16, hparam_id: HP_DEFAULT, data_hash, code_version: matter_core::types::TRAINER_CODE_VERSION }
 }
 
 // ---------------------------------------------------------------- demo
@@ -221,7 +221,7 @@ fn mine(difficulty: u64) {
 // ---------------------------------------------------------------- vectors
 
 fn vectors() {
-    println!("# Matter nano training vectors v1");
+    println!("# Matter nano training vectors v{}", matter_core::types::TRAINER_CODE_VERSION);
     let cutoff = 1_767_225_600u64;
     let all = synth_dataset(seed("demo"), 500, cutoff);
     println!("dataset hash {}", hex(&all.hash()));

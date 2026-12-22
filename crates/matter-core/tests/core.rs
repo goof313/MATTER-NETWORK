@@ -111,7 +111,7 @@ fn ids_are_domain_separated() {
         arch_id: 1,
         hparam_id: 1,
         data_hash: seed("d"),
-        code_version: 1,
+        code_version: matter_core::types::TRAINER_CODE_VERSION,
     };
     assert_ne!(n.id(), tagged("MATTER/TASK", &[&n.encode()]));
     assert_eq!(n.encode().len(), NanoSpec::WIRE_LEN);
@@ -136,7 +136,7 @@ fn a_nano_is_claimed_by_its_seed() {
             arch_id: 1,
             hparam_id: 7,
             data_hash: task.dataset_hash,
-            code_version: 1,
+            code_version: matter_core::types::TRAINER_CODE_VERSION,
         },
         miner,
         predictions: vec![1, 2, 3, 4],
@@ -182,7 +182,7 @@ fn demo_header(task_id: Hash32, miner: Address, nonce: u64, prev: Hash32, w: Has
             arch_id: 1,
             hparam_id: 0,
             data_hash: seed("kras-data"),
-            code_version: 1,
+            code_version: matter_core::types::TRAINER_CODE_VERSION,
         },
         weights_hash: w,
         tx_root: seed("txs"),

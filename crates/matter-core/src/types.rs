@@ -194,6 +194,21 @@ impl Task {
     }
 }
 
+/// Version of the training code a nano's weights were produced by.
+///
+/// Verification re-trains the nano and compares weight hashes, so two nodes
+/// running different trainer arithmetic disagree on every block. Carrying the
+/// version lets a verifier say so plainly instead of reporting the mismatch as
+/// a forged proof.
+///
+/// 1: the original fixed-length schedule.
+/// 2: symmetric gradient rounding. Version 1 divided gradients with an
+///    arithmetic shift, which rounds toward negative infinity and so discarded
+///    sub-quantum positive gradients while applying negative ones in full. The
+///    whole weight matrix ratcheted one way and the model collapsed onto
+///    counting set bits in its input.
+pub const TRAINER_CODE_VERSION: u32 = 2;
+
 /// A nano is defined by its seed, not its weights: 72 bytes that anyone can
 /// re-run to recover the model bit for bit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

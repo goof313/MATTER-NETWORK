@@ -60,7 +60,7 @@ fn main() {
         arch_id: 1,
         hparam_id: 7,
         data_hash: task.dataset_hash,
-        code_version: 1,
+        code_version: matter_core::types::TRAINER_CODE_VERSION,
     };
     println!("nano id {} wire_len {}", hex(&nano.id()), NanoSpec::WIRE_LEN);
 

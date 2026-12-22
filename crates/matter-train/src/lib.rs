@@ -198,19 +198,46 @@ pub struct Arch {
 /// Hyperparameters, fixed by `hparam_id`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HParams {
-    /// Samples visited. Training is online: one sample, one update.
+    /// Samples visited. Training is online: one sample, one update. With
+    /// `val_shift` set this is a ceiling, not a target: the schedule stops at
+    /// whatever length validated best.
     pub steps: u32,
     /// Weight update is `grad >> lr_shift`.
     pub lr_shift: u32,
     /// Initial weights are uniform in `-init_range..=init_range` (Q16).
     pub init_range: i32,
+    /// Hold `1/2^val_shift` of the rows out of the first pass to choose a
+    /// stopping point. 0 disables early stopping and trains the full `steps`.
+    ///
+    /// The slice is drawn at random, which is known to be too weak: see
+    /// `HP_EARLY_STOP`. A split that separates analogues is what this wants.
+    ///
+    /// This exists because the architecture can memorise its training set: 1024
+    /// inputs by 16 hidden units is 16,384 weights, and a real assay table runs
+    /// to a few thousand rows. Measured on EGFR, training the full 24,000 steps
+    /// reached 0.906 rank correlation on the rows it had seen and 0.068 on rows
+    /// published after the cutoff, while stopping near 1,000 steps scored 0.217
+    /// on those same unseen rows. A fixed step count therefore makes every
+    /// honest miner submit a memorised model, so the stopping point has to be
+    /// part of the work rather than a constant.
+    pub val_shift: u32,
+    /// How often the first pass measures validation error. Ignored when
+    /// `val_shift` is 0.
+    pub eval_every: u32,
+    /// Every `decay_every` steps, shrink all weights by `w >> decay_shift`.
+    /// 0 disables decay. Rarely-seen input bits otherwise keep whatever value
+    /// memorised them.
+    pub decay_shift: u32,
+    pub decay_every: u32,
 }
 
 /// `arch_id = 1`: a 1024-bit fingerprint into 16 hidden units into one value.
 /// 32 KB of int16 weights, which is what makes it shared-memory resident.
 pub const ARCH_FP1024_H16: u16 = 1;
-/// `hparam_id = 1`: the default schedule.
+/// `hparam_id = 1`: the original fixed-length schedule. Overfits real data.
 pub const HP_DEFAULT: u16 = 1;
+/// `hparam_id = 3`: validated early stopping plus weight decay.
+pub const HP_EARLY_STOP: u16 = 3;
 
 pub fn arch(id: u16) -> Option<Arch> {
     match id {
@@ -230,8 +257,50 @@ pub fn shared_bytes(a: Arch) -> usize {
 
 pub fn hparams(id: u16) -> Option<HParams> {
     match id {
-        HP_DEFAULT => Some(HParams { steps: 24_000, lr_shift: 9, init_range: ONE / 64 }),
-        2 => Some(HParams { steps: 60_000, lr_shift: 10, init_range: ONE / 64 }),
+        // Legacy: a fixed-length schedule with no validation. Kept so old
+        // specs stay reproducible; it overfits real assay data badly.
+        HP_DEFAULT => Some(HParams {
+            steps: 24_000,
+            lr_shift: 9,
+            init_range: ONE / 64,
+            val_shift: 0,
+            eval_every: 0,
+            decay_shift: 0,
+            decay_every: 0,
+        }),
+        2 => Some(HParams {
+            steps: 60_000,
+            lr_shift: 10,
+            init_range: ONE / 64,
+            val_shift: 0,
+            eval_every: 0,
+            decay_shift: 0,
+            decay_every: 0,
+        }),
+        // Early stopping on held-out rank correlation, plus weight decay.
+        //
+        // NOT yet sufficient, and not the default for that reason. It removes
+        // the fixed step count, but on EGFR it still chose a long schedule and
+        // left holdout correlation at 0.07, because no slice taken from
+        // pre-cutoff rows predicts post-cutoff accuracy: medicinal chemistry
+        // arrives in series of near-identical analogues, so a held-out row
+        // nearly always has a close relative in the fit set. Held-out rank
+        // correlation climbed to 0.84 on a random slice and 0.69 on a
+        // date-ordered one while the true holdout fell to 0.05.
+        //
+        // Separating the slice by Tanimoto distance does track the holdout, but
+        // at a 55% cut only 261 of 2,648 EGFR rows survive as independent — the
+        // measurement that shows this architecture carries roughly sixty
+        // parameters per independent compound.
+        HP_EARLY_STOP => Some(HParams {
+            steps: 24_000,
+            lr_shift: 9,
+            init_range: ONE / 64,
+            val_shift: 2,
+            eval_every: 250,
+            decay_shift: 7,
+            decay_every: 500,
+        }),
         _ => None,
     }
 }
@@ -342,29 +411,132 @@ pub fn train_explicit(data: &Dataset, spec: &NanoSpec, a: Arch, hp: HParams) -> 
     }
     debug_assert!(shared_bytes(a) <= 48 << 10, "an architecture must fit in GPU shared memory");
 
+    let n = data.rows.len();
+
+    // No validation slice: the original fixed-length schedule, unchanged.
+    if hp.val_shift == 0 {
+        let mut w = init_weights(spec, a, &hp);
+        let idx: Vec<u32> = (0..n as u32).collect();
+        run_span(data, &idx, &mut w, &hp, spec, hp.steps, None);
+        return Ok(w);
+    }
+
+    // Split the rows: `1/2^val_shift` of them judge the stopping point and are
+    // kept out of the first pass entirely. The permutation comes from the nano
+    // seed, so every node reproduces the same split and two nanos on the same
+    // task split differently — which is where ensemble diversity comes from.
+    let mut split = Stream::new("MATTER/VALSPLIT", &spec.seed);
+    let mut perm: Vec<u32> = (0..n as u32).collect();
+    split.shuffle(&mut perm);
+    let n_val = (n >> hp.val_shift).max(1);
+    if n <= n_val + 1 {
+        return Err(TrainErr::EmptyDataset);
+    }
+    let (val, fit) = perm.split_at(n_val);
+
+    // Pass 1: train on `fit`, and every `eval_every` steps ask `val` how the
+    // model does on rows it has never seen. Remember the length that answered
+    // best. Nothing is snapshotted — holding a second copy of the weights would
+    // double the 32 KB layer and push the nano out of GPU shared memory, so the
+    // pass records a step count and not a model.
+    let mut probe = init_weights(spec, a, &hp);
+    let mut best_score = i64::MIN;
+    let mut best_steps = hp.eval_every.max(1);
+    run_span(
+        data,
+        fit,
+        &mut probe,
+        &hp,
+        spec,
+        hp.steps,
+        Some((val, &mut best_score, &mut best_steps)),
+    );
+
+    // Pass 2: start again from the same seed and train on every row, including
+    // the validation slice, for exactly the length that validated best. Costs
+    // one more pass; a nano is ~40 ms against a 60 s block, so that is affordable
+    // and it keeps the final model fitted on all the data.
+    let mut w = init_weights(spec, a, &hp);
+    let all: Vec<u32> = (0..n as u32).collect();
+    run_span(data, &all, &mut w, &hp, spec, best_steps, None);
+    Ok(w)
+}
+
+/// Initial weights for a spec. Identical for the same seed, which is what lets
+/// the second pass restart from exactly where the first one did.
+fn init_weights(spec: &NanoSpec, a: Arch, hp: &HParams) -> Weights {
     let h = a.n_hidden as usize;
     let mut init = Stream::new("MATTER/INIT", &spec.seed);
-    let mut w = Weights {
+    Weights {
         arch: a,
         w1: (0..a.n_in as usize * h).map(|_| init.centered(hp.init_range) as W1).collect(),
         b1: (0..h).map(|_| init.centered(hp.init_range)).collect(),
         w2: (0..h).map(|_| init.centered(hp.init_range)).collect(),
         b2: 0,
-    };
+    }
+}
 
+/// How well the model ranks a held-out slice, as the scaled Spearman the chain
+/// itself pays on.
+///
+/// The metric matters more than the slice. Measured on EGFR, absolute error on
+/// held-out rows falls monotonically out to 24,000 steps — on a random slice and
+/// on a back-dated one alike — while rank correlation on rows published after
+/// the cutoff peaks near 1,000 steps and then collapses. Stopping on error
+/// therefore selects the worst available model. The model goes on calibrating
+/// its magnitudes long after it has stopped ordering compounds correctly, and
+/// ordering is the whole product: a screening list is a ranking.
+///
+/// So the stopping rule optimises exactly what `RULE_SPEARMAN_TOPK` rewards.
+/// Any gap between the two is a gap a miner would be paid to exploit.
+fn val_rank(w: &Weights, data: &Dataset, idx: &[u32]) -> Option<i64> {
+    if idx.len() < 2 {
+        return None;
+    }
+    let mut pred = Vec::with_capacity(idx.len());
+    let mut truth = Vec::with_capacity(idx.len());
+    for &i in idx {
+        let row = &data.rows[i as usize];
+        pred.push(w.predict(&row.bits));
+        truth.push(row.value);
+    }
+    matter_core::score::spearman_scaled(&pred, &truth)
+}
+
+/// Train `w` for `steps` samples drawn from `idx`.
+///
+/// With `watch` set, every `eval_every` steps the weights are scored against a
+/// held-out slice and the best-scoring length is recorded.
+//
+// Indices are written out rather than iterated: the exact order of every sum and
+// every update is a consensus rule, and it should be obvious in the source which
+// order that is. Iterator sugar would hide it.
+#[allow(clippy::needless_range_loop)]
+fn run_span(
+    data: &Dataset,
+    idx: &[u32],
+    w: &mut Weights,
+    hp: &HParams,
+    spec: &NanoSpec,
+    steps: u32,
+    mut watch: Option<(&[u32], &mut i64, &mut u32)>,
+) {
+    if idx.is_empty() {
+        return;
+    }
+    let h = w.arch.n_hidden as usize;
     // Visit order: a reshuffled permutation per pass, from the seed.
-    let n = data.rows.len() as u32;
-    let mut order: Vec<u32> = (0..n).collect();
+    let mut order: Vec<u32> = (0..idx.len() as u32).collect();
     let mut shuf = Stream::new("MATTER/ORDER", &spec.seed);
     shuf.shuffle(&mut order);
 
     let mut hv = vec![0i32; h];
-    for step in 0..hp.steps as usize {
-        let pos = step % n as usize;
+    for step in 0..steps as usize {
+        let pos = step % idx.len();
         if pos == 0 && step > 0 {
             shuf.shuffle(&mut order);
         }
-        let row = &data.rows[order[pos] as usize];
+        let row = &data.rows[idx[order[pos] as usize] as usize];
 
         // Forward.
         let mut y: i64 = w.b2 as i64;
@@ -375,35 +547,84 @@ pub fn train_explicit(data: &Dataset, spec: &NanoSpec, a: Arch, hp: HParams) -> 
 
         // Error, clipped.
         let e = (y - row.value as i64).clamp(-MAX_ERR, MAX_ERR);
-        if e == 0 {
-            continue;
+        if e != 0 {
+            // Backward and update, in one pass, in index order.
+            for j in 0..h {
+                let g2 = shr_round(e * hv[j] as i64, SHIFT);
+                w.w2[j] = sub_shift(w.w2[j], g2, hp.lr_shift);
+                if hv[j] > 0 {
+                    let dh = shr_round(e * w.w2[j] as i64, SHIFT);
+                    if dh != 0 {
+                        for &i in &row.bits {
+                            let k = i as usize * h + j;
+                            w.w1[k] = sub_shift_w1(w.w1[k], dh, hp.lr_shift);
+                        }
+                        w.b1[j] = sub_shift(w.b1[j], dh, hp.lr_shift);
+                    }
+                }
+            }
+            w.b2 = sub_shift(w.b2, e, hp.lr_shift);
         }
 
-        // Backward and update, in one pass, in index order.
-        for j in 0..h {
-            let g2 = (e * hv[j] as i64) >> SHIFT;
-            w.w2[j] = sub_shift(w.w2[j], g2, hp.lr_shift);
-            if hv[j] > 0 {
-                let dh = (e * w.w2[j] as i64) >> SHIFT;
-                if dh != 0 {
-                    for &i in &row.bits {
-                        let k = i as usize * h + j;
-                        w.w1[k] = sub_shift_w1(w.w1[k], dh, hp.lr_shift);
+        // Decay pulls every weight toward zero by a fixed fraction. A bit seen
+        // once keeps whatever value fitted that one row unless something pulls
+        // it back; this is that something.
+        if hp.decay_shift > 0 && hp.decay_every > 0 && (step + 1) % hp.decay_every as usize == 0 {
+            for k in 0..w.w1.len() {
+                let d = shr_round(w.w1[k] as i64, hp.decay_shift);
+                w.w1[k] = (w.w1[k] as i64 - d) as W1;
+            }
+            for j in 0..h {
+                w.w2[j] = (w.w2[j] as i64 - shr_round(w.w2[j] as i64, hp.decay_shift)) as i32;
+            }
+        }
+
+        if let Some((val, best_score, best_steps)) = watch.as_mut() {
+            if hp.eval_every > 0 && (step + 1) % hp.eval_every as usize == 0 {
+                if let Some(rho) = val_rank(w, data, val) {
+                    if rho > **best_score {
+                        **best_score = rho;
+                        **best_steps = step as u32 + 1;
                     }
-                    w.b1[j] = sub_shift(w.b1[j], dh, hp.lr_shift);
                 }
             }
         }
-        w.b2 = sub_shift(w.b2, e, hp.lr_shift);
     }
-    Ok(w)
 }
 
-/// `v - (g >> shift)`, saturating. Arithmetic shift rounds toward negative
-/// infinity, which is fine as long as it does so identically everywhere.
+/// Divide by `2^shift`, rounding to nearest, symmetrically about zero.
+///
+/// A plain arithmetic `>>` rounds toward negative infinity, which is NOT safe
+/// here even though it is deterministic. It is asymmetric: with `shift = 9`, a
+/// gradient of `+1` shifts to `0` and moves nothing, while `-1` shifts to `-1`
+/// and moves the weight by a full unit. Every sub-quantum negative gradient
+/// therefore nudges its weight one way and every positive one is discarded, so
+/// across millions of updates the whole weight matrix ratchets in one
+/// direction. A nano trained that way stops responding to its labels and its
+/// output collapses onto the number of set bits in the input — measured on real
+/// assay data as a 64/36 split in weight sign and a mean of +716 against an
+/// initial mean of zero.
+///
+/// Rounding to nearest with a sign-symmetric rule removes the bias and stays
+/// exact integer arithmetic, so every node still computes bit-identical
+/// weights.
+#[inline]
+fn shr_round(v: i64, shift: u32) -> i64 {
+    if shift == 0 {
+        return v;
+    }
+    let half = 1i64 << (shift - 1);
+    if v >= 0 {
+        (v.saturating_add(half)) >> shift
+    } else {
+        -((half.saturating_sub(v)) >> shift)
+    }
+}
+
+/// `v - g/2^shift`, rounded symmetrically and saturating.
 #[inline]
 fn sub_shift(v: i32, g: i64, shift: u32) -> i32 {
-    (v as i64).saturating_sub(g >> shift).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    (v as i64).saturating_sub(shr_round(g, shift)).clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
 /// The same, clamped to int16. Trained weights sit far inside this range, so the
@@ -411,10 +632,80 @@ fn sub_shift(v: i32, g: i64, shift: u32) -> i32 {
 /// everywhere, not wrap.
 #[inline]
 fn sub_shift_w1(v: W1, g: i64, shift: u32) -> W1 {
-    (v as i64).saturating_sub(g >> shift).clamp(W1::MIN as i64, W1::MAX as i64) as W1
+    (v as i64).saturating_sub(shr_round(g, shift)).clamp(W1::MIN as i64, W1::MAX as i64) as W1
 }
 
 /// Predictions for a scored set, in row order — what a finding publishes.
 pub fn predict_all(w: &Weights, scored: &Dataset) -> Vec<i32> {
     scored.rows.iter().map(|r| w.predict(&r.bits)).collect()
+}
+
+#[cfg(test)]
+mod rounding {
+    use super::*;
+
+    #[test]
+    fn gradient_rounding_is_symmetric_about_zero() {
+        // The bug this guards: a plain arithmetic `>>` rounds toward negative
+        // infinity, so `+1 >> 9` is 0 and moves nothing while `-1 >> 9` is -1
+        // and moves a weight a whole unit. Sub-quantum gradients then only ever
+        // push one way.
+        for shift in 1..=16u32 {
+            let q = 1i64 << shift;
+            for mag in [0, 1, 2, q / 4, q / 2 - 1, q / 2, q - 1, q, q + 1, 3 * q, 1 << 30] {
+                assert_eq!(
+                    shr_round(mag, shift),
+                    -shr_round(-mag, shift),
+                    "shr_round({mag}, {shift}) is not the mirror of its negation"
+                );
+            }
+            // A plain shift fails exactly this case; round-to-nearest must not.
+            assert_eq!(shr_round(1, shift), -shr_round(-1, shift));
+        }
+    }
+
+    #[test]
+    fn rounding_is_to_nearest_not_toward_zero() {
+        // Half a quantum and above must move a weight, or small but real
+        // gradients are silently discarded and the model stops learning from
+        // them.
+        assert_eq!(shr_round(1 << 8, 9), 1, "half a quantum should round up");
+        assert_eq!(shr_round(-(1 << 8), 9), -1, "and the same downward");
+        assert_eq!(shr_round((1 << 8) - 1, 9), 0, "just under half stays put");
+    }
+
+    #[test]
+    fn training_does_not_ratchet_weights_one_way() {
+        // The symptom the asymmetry produced, caught directly: on data centred
+        // about zero an unbiased learner ends with roughly as many positive
+        // weights as negative. With the arithmetic shift this came out at 64/36
+        // with a mean of +716 against an initial mean of zero, and the nano's
+        // output collapsed onto the number of set bits in its input.
+        let cutoff = 1_767_225_600u64;
+        let all = synth::dataset(matter_core::hash::tagged("MATTER/TEST", &[b"ratchet"]), 1_500, cutoff);
+        let (train_set, _) = all.back_dated_split(cutoff);
+        let spec = NanoSpec {
+            task_id: matter_core::hash::tagged("MATTER/TEST", &[b"task"]),
+            seed: matter_core::hash::tagged("MATTER/TEST", &[b"seed"]),
+            arch_id: ARCH_FP1024_H16,
+            hparam_id: HP_DEFAULT,
+            data_hash: train_set.hash(),
+            code_version: matter_core::types::TRAINER_CODE_VERSION,
+        };
+        let w = train(&train_set, &spec, ARCH_FP1024_H16, HP_DEFAULT).expect("trains");
+
+        let pos = w.w1.iter().filter(|&&x| x > 0).count();
+        let total = w.w1.len();
+        let share = pos as f64 / total as f64;
+        assert!(
+            (0.42..=0.58).contains(&share),
+            "weight signs are lopsided ({pos}/{total} positive): the update is biased"
+        );
+
+        let mean = w.w1.iter().map(|&x| x as i64).sum::<i64>() / total as i64;
+        assert!(
+            mean.abs() < 200,
+            "weights drifted to a mean of {mean}; an unbiased update stays near zero"
+        );
+    }
 }

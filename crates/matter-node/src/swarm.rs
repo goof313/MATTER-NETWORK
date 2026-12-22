@@ -228,7 +228,7 @@ mod tests {
                 arch_id: matter_train::ARCH_FP1024_H16,
                 hparam_id: matter_train::HP_DEFAULT,
                 data_hash: data.hash(),
-                code_version: 1,
+                code_version: matter_core::types::TRAINER_CODE_VERSION,
             })
             .collect()
     }
