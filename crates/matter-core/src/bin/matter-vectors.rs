@@ -41,6 +41,7 @@ fn main() {
         epoch: 1,
         target_id: target.id(),
         dataset_hash: seed("kras-data"),
+        scored_hash: seed("kras-scored"),
         dataset_url: "https://matter.example/datasets/kras-g12c-v1".into(),
         holdout: Holdout::BackDated { cutoff_unix: 1_767_225_600, scored_commitment: seed("holdout") },
         scoring_rule: RULE_SPEARMAN_TOPK,

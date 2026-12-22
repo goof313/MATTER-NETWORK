@@ -35,6 +35,7 @@ fn task_for(epoch: u64, proposer: Address, truth: &[i32]) -> Task {
         epoch,
         target_id: target().id(),
         dataset_hash: seed("data"),
+        scored_hash: seed("scored"),
         dataset_url: "https://matter.example/d".into(),
         holdout: Holdout::BackDated { cutoff_unix: NOW, scored_commitment: Holdout::commit(epoch, truth) },
         scoring_rule: RULE_SPEARMAN_TOPK,
@@ -711,4 +712,55 @@ fn the_default_fee_is_one_a_block_will_actually_accept() {
         Ok(()),
         "the fee send chooses by default has to be one a block accepts"
     );
+}
+
+/// A task that publishes nowhere to predict cannot be opened.
+///
+/// A finding is a list of predictions in the task's canonical row order. That
+/// order is the scored set, and a task used to publish only its training rows —
+/// so a miner had the data to train on and nothing to be scored against, no
+/// finding could be produced, and the reward pool could never be paid to
+/// anybody. The demo could score findings only because it generated the scored
+/// rows itself and never had to publish them.
+///
+/// A task that names no scored set, or names the training set as its scored
+/// set, would still open and take its epoch's slot. So it is refused.
+#[test]
+fn a_task_without_a_scored_set_is_refused() {
+    let mut kv = chain();
+    let auth = key("auth");
+    let miner = key("miner").address();
+    {
+        let mut st = State::new(&mut kv);
+        st.set_authority(&auth.address());
+        st.credit(&auth.address(), FUNDED * 10);
+    }
+    let t = target();
+    assert_eq!(mine(&mut kv, &miner, vec![tx_paid(&auth, 0, TxKind::PostTarget(Box::new(t.clone())))]), Ok(()));
+
+    let good = task_for(1, auth.address(), &[1, 2, 3, 4]);
+    assert_ne!(good.dataset_hash, good.scored_hash, "the fixture names two distinct sets");
+
+    // Nothing to predict over.
+    let mut none = good.clone();
+    none.scored_hash = [0u8; 32];
+    assert_eq!(
+        mine(&mut kv, &miner, vec![tx_paid(&auth, 1, TxKind::PostTask(Box::new(none)))]),
+        Err(ChainErr::Tx(TxErr::BadScoredSet)),
+        "a task with no scored set must not open"
+    );
+
+    // Scored on the rows it trained on, which is no test of anything.
+    let mut same = good.clone();
+    same.scored_hash = same.dataset_hash;
+    assert_eq!(
+        mine(&mut kv, &miner, vec![tx_paid(&auth, 1, TxKind::PostTask(Box::new(same)))]),
+        Err(ChainErr::Tx(TxErr::BadScoredSet)),
+        "a task scored on its own training rows must not open"
+    );
+
+    // And a well-formed one still does, so the rule is not simply refusing
+    // everything.
+    assert_eq!(mine(&mut kv, &miner, vec![tx_paid(&auth, 1, TxKind::PostTask(Box::new(good)))]), Ok(()));
+    assert!(State::new(&mut kv).task(1).is_some(), "the task should be open");
 }

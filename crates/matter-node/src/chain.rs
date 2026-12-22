@@ -55,6 +55,9 @@ pub enum ChainErr {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TxErr {
+    /// The task's training and scored sets are the same, or one is absent.
+    /// Either way no finding could be produced for it.
+    BadScoredSet,
     /// Does not pay for the space it takes up.
     FeeTooLow {
         paid: u64,
@@ -283,6 +286,14 @@ pub(crate) fn apply_tx<K: Kv>(st: &mut State<K>, tx: &Tx, h: &BlockHeader) -> Re
             }
             if t.epoch < h.epoch || st.task(t.epoch).is_some() {
                 return Err(TxErr::TaskSlotTaken);
+            }
+            // A task must name two distinct sets: the rows a nano trains on,
+            // and the rows it is scored on. Without the second one a miner has
+            // nothing to predict over and no finding can be produced at all, so
+            // a task missing it would open, take its epoch's slot, and pay out
+            // nothing to anybody.
+            if t.scored_hash == t.dataset_hash || t.scored_hash == [0u8; 32] || t.dataset_hash == [0u8; 32] {
+                return Err(TxErr::BadScoredSet);
             }
             let target = st.target(&t.target_id).ok_or(TxErr::UnknownTarget)?;
             task_is_admissible(t, &target).map_err(TxErr::Safety)?;

@@ -234,7 +234,11 @@ fn mine_block(
 
 fn send(chain: &mut NodeChain<DiskKv>, sk: &SecretKey, kind: TxKind) -> Tx {
     let nonce = chain.state().account(&sk.address()).nonce;
-    Tx::sign(TxBody { nonce, from: sk.public(), fee: 0, kind }, sk)
+    // Priced by size, so the fee is measured rather than guessed: sign once to
+    // find out how large the transaction is, then sign it again paying for that.
+    let probe = Tx::sign(TxBody { nonce, from: sk.public(), fee: 0, kind: kind.clone() }, sk);
+    let fee = params::min_fee_for(probe.encode().len());
+    Tx::sign(TxBody { nonce, from: sk.public(), fee, kind }, sk)
 }
 
 fn demo(dir: &Path) -> Result<(), String> {
@@ -246,6 +250,10 @@ fn demo(dir: &Path) -> Result<(), String> {
     let all = synth::dataset(tagged("MATTER/DEMO", &[b"v1"]), 1_200, cutoff);
     let (train_set, scored) = all.back_dated_split(cutoff);
     let truth: Vec<i32> = scored.rows.iter().map(|r| r.value).collect();
+    // What miners are given to predict over: the same rows, same order, with
+    // the answers taken out. The real values are committed to below and
+    // published once submissions close.
+    let scored_inputs = scored.without_values();
     println!(
         "Dataset: {} rows to train on, {} scored rows published after the cutoff",
         train_set.rows.len(),
@@ -258,7 +266,14 @@ fn demo(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(&ds_dir).map_err(|e| format!("cannot create {}: {e}", ds_dir.display()))?;
     let ds_path = ds_dir.join(format!("{}.csv", hex(&train_set.hash())));
     std::fs::write(&ds_path, train_set.to_csv()).map_err(|e| format!("cannot write {}: {e}", ds_path.display()))?;
-    println!("Dataset published to {}", ds_path.display());
+    // And the scored rows, with their answers taken out. A finding is a list of
+    // predictions in the task's canonical row order, and this file is that
+    // order: without it a miner has nothing to be scored on.
+    let sc_path = ds_dir.join(format!("{}.csv", hex(&scored_inputs.hash())));
+    std::fs::write(&sc_path, scored_inputs.to_csv())
+        .map_err(|e| format!("cannot write {}: {e}", sc_path.display()))?;
+    println!("Training rows published to {}", ds_path.display());
+    println!("Scored rows (answers withheld) published to {}", sc_path.display());
 
     let mut datasets = Datasets::new(ds_dir, matter_train::synth::BITS);
     datasets.insert(train_set.clone());
@@ -275,6 +290,7 @@ fn demo(dir: &Path) -> Result<(), String> {
         epoch,
         target_id: target.id(),
         dataset_hash: train_set.hash(),
+        scored_hash: scored_inputs.hash(),
         dataset_url: "local://demo".into(),
         holdout: Holdout::BackDated { cutoff_unix: cutoff, scored_commitment: Holdout::commit(epoch, &truth) },
         scoring_rule: RULE_SPEARMAN_TOPK,
@@ -292,8 +308,13 @@ fn demo(dir: &Path) -> Result<(), String> {
     // from anywhere but its own blocks is a chain nobody else can check — which
     // is exactly what the two-node test caught.
     let mut nonce = chain.state().account(&sk.address()).nonce;
-    let mut authority_tx = |kind| {
-        let t = Tx::sign(TxBody { nonce, from: sk.public(), fee: 0, kind }, &sk);
+    // Block space is priced by the byte, so a zero fee is refused by every
+    // node — including this one. The demo signs twice: once to measure the
+    // transaction, once to pay for it.
+    let mut authority_tx = |kind: TxKind| {
+        let probe = Tx::sign(TxBody { nonce, from: sk.public(), fee: 0, kind: kind.clone() }, &sk);
+        let fee = params::min_fee_for(probe.encode().len());
+        let t = Tx::sign(TxBody { nonce, from: sk.public(), fee, kind }, &sk);
         nonce += 1;
         t
     };
@@ -847,6 +868,27 @@ fn main() {
                 send_cmd(&d, &to, &amount, nonce, fee)
             }
         }
+        (Some("post-task"), Some(d)) => {
+            let csv = args.get(2).cloned().unwrap_or_default();
+            let name = flag("--name").unwrap_or_default();
+            let cutoff = flag("--cutoff").and_then(|x| x.parse().ok());
+            let epoch = flag("--epoch").and_then(|x| x.parse().ok());
+            match (csv.is_empty() || name.is_empty(), cutoff, epoch) {
+                (false, Some(cutoff), Some(epoch)) => post_task_cmd(
+                    &d,
+                    &csv,
+                    &name,
+                    &flag("--ref").unwrap_or_default(),
+                    cutoff,
+                    epoch,
+                    flag("--pool").and_then(|x| x.parse().ok()).unwrap_or(0),
+                    flag("--topk").and_then(|x| x.parse().ok()).unwrap_or(20),
+                ),
+                _ => Err("usage: matter-node post-task <dir> <data.csv> --name <target> --cutoff <unix> \
+                          --epoch <n> [--ref UniProt:XXXXX] [--pool MATTER] [--topk N]"
+                    .into()),
+            }
+        }
         (Some("swarm"), Some(d)) => {
             let n = flag("--candidates").and_then(|x| x.parse().ok()).unwrap_or(200);
             swarm_cmd(&d, n)
@@ -895,13 +937,125 @@ fn main() {
             eprintln!("  matter-node swarm  <dir> [--candidates 200]");
             eprintln!("  matter-node send   <dir> <matter1address> <amount> [--nonce N] [--fee quanta]");
             eprintln!("                           [--mine] [--no-swarm] [--no-lan]");
-            eprintln!("  matter-node run    <dir> [--listen 0.0.0.0:30333] [--peer host:port,...] [--mine] [--no-lan]");
+            eprintln!("  matter-node run    <dir> [--listen 0.0.0.0:30333] [--peer host:port,...] [--mine] [--no-lan]
+  matter-node post-task <dir> <data.csv> --name <target> --cutoff <unix> --epoch <n>
+                           [--ref UniProt:XXXXX] [--pool MATTER] [--topk N]");
             std::process::exit(2);
         }
     };
     if let Err(e) = r {
         eprintln!("ERROR: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Post a real task from a dataset on disk.
+///
+/// This is what turns a CSV into something the network will work on, and until
+/// now there was no way to do it: the chain has carried `PostTarget` and
+/// `PostTask` from the start, but nothing built them except the demo, with
+/// synthetic data it generated itself.
+///
+/// The split is the whole point. Rows published before the cutoff are what a
+/// nano trains on; rows published after it are what it is scored against, and
+/// they go out with their values removed. The answers are committed to in the
+/// task and published only once submissions close, so the inputs can be handed
+/// to anybody while the answers stay out of reach — and because the answers
+/// already exist in the world and the cutoff is on the chain, anyone can audit
+/// afterwards that the scored rows really did postdate it. Nobody, the proposer
+/// included, can forge them.
+#[allow(clippy::too_many_arguments)]
+fn post_task_cmd(
+    dir: &Path,
+    csv_path: &str,
+    name: &str,
+    external_ref: &str,
+    cutoff: u64,
+    epoch: u64,
+    pool_matter: u64,
+    topk: u32,
+) -> Result<(), String> {
+    let sk = load_key(dir)?;
+    let text = std::fs::read_to_string(csv_path).map_err(|e| format!("cannot read {csv_path}: {e}"))?;
+    let all = Dataset::from_csv(&text, synth::BITS).map_err(|e| format!("{csv_path} is not a dataset: {e:?}"))?;
+    let (train_set, scored) = all.back_dated_split(cutoff);
+    if train_set.rows.is_empty() || scored.rows.is_empty() {
+        return Err(format!(
+            "the cutoff leaves {} training rows and {} scored rows; both sides need data",
+            train_set.rows.len(),
+            scored.rows.len()
+        ));
+    }
+    let scored_inputs = scored.without_values();
+    let truth: Vec<i32> = scored.rows.iter().map(|r| r.value).collect();
+
+    let ds_dir = dir.join("datasets");
+    std::fs::create_dir_all(&ds_dir).map_err(|e| format!("cannot create {}: {e}", ds_dir.display()))?;
+    for (d, what) in [(&train_set, "training rows"), (&scored_inputs, "scored rows, answers withheld")] {
+        let p = ds_dir.join(format!("{}.csv", hex(&d.hash())));
+        std::fs::write(&p, d.to_csv()).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+        println!("{:<34} {} rows -> {}", what, d.rows.len(), p.display());
+    }
+
+    let target = Target {
+        name: name.into(),
+        class: TargetClass::Oncology,
+        sequence_hash: matter_core::hash::tagged("MATTER/TARGET", &[name.as_bytes(), external_ref.as_bytes()]),
+        external_ref: external_ref.into(),
+    };
+    let task = Task {
+        epoch,
+        target_id: target.id(),
+        dataset_hash: train_set.hash(),
+        scored_hash: scored_inputs.hash(),
+        // Datasets travel between peers by hash, so this is a courtesy for
+        // anyone fetching out of band rather than something nodes rely on.
+        dataset_url: String::new(),
+        holdout: Holdout::BackDated { cutoff_unix: cutoff, scored_commitment: Holdout::commit(epoch, &truth) },
+        scoring_rule: RULE_SPEARMAN_TOPK,
+        topk,
+        // Paid only above what the published baseline reaches, so a finding has
+        // to beat the obvious answer and not merely exist.
+        baseline: 0,
+        caps: NanoCaps::default(),
+        reward_pool: pool_matter.saturating_mul(params::QUANTA_PER_MATTER),
+        proposer: sk.address(),
+        open_block: epoch * params::EPOCH_BLOCKS,
+    };
+    matter_core::safety::task_is_admissible(&task, &target).map_err(|e| format!("{e:?}"))?;
+
+    let nonce = read_nonce(dir, &sk.address())?;
+    let mut txs = Vec::new();
+    for (i, kind) in [TxKind::PostTarget(Box::new(target)), TxKind::PostTask(Box::new(task))].into_iter().enumerate() {
+        let n = nonce + i as u64;
+        let probe = Tx::sign(TxBody { nonce: n, from: sk.public(), fee: 0, kind: kind.clone() }, &sk);
+        let fee = params::min_fee_for(probe.encode().len());
+        txs.push(Tx::sign(TxBody { nonce: n, from: sk.public(), fee, kind }, &sk));
+    }
+
+    println!("\nEpoch      {epoch}  (opens at block {})", epoch * params::EPOCH_BLOCKS);
+    println!("Cutoff     {cutoff}");
+    println!("Pool       {pool_matter} MATTER");
+    println!("\nTwo transactions, in this order. The target has to be on the chain before");
+    println!("the task that names it, so relay them in order and let the first confirm:");
+    for (label, t) in [("target", &txs[0]), ("task", &txs[1])] {
+        println!("\n{label} (nonce {}, fee {}):", t.body.nonce, t.body.fee);
+        println!("  curl -s <node>/v1/tx -H 'content-type: application/json' \\");
+        println!("    -d '{{\"hex\":\"{}\"}}'", hex(&t.encode()));
+    }
+    println!("\nThe answers are committed to, not published. After submissions close, reveal");
+    println!("them with the values of the scored rows in the same order as the file above.");
+    Ok(())
+}
+
+/// The authority's next nonce, from the chain if it can be opened.
+fn read_nonce(dir: &Path, who: &Address) -> Result<u64, String> {
+    match DiskKv::open(&dir.join("chain.matterdb")) {
+        Ok(mut kv) => Ok(State::new(&mut kv).account(who).nonce),
+        // A running node holds the database, which is the usual case.
+        Err(_) => Err("the chain database is in use by the running node, so read the nonce from \
+                       /v1/account/<address> and pass it with --nonce"
+            .into()),
     }
 }
 

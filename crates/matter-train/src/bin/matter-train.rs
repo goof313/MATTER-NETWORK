@@ -23,11 +23,12 @@ fn seed(tag: &str) -> [u8; 32] {
 
 use matter_train::synth::{dataset as synth_dataset, BITS};
 
-fn demo_task(train: &Dataset, cutoff: u64, proposer: Address) -> Task {
+fn demo_task(train: &Dataset, scored: &Dataset, cutoff: u64, proposer: Address) -> Task {
     Task {
         epoch: 1,
         target_id: seed("target"),
         dataset_hash: train.hash(),
+        scored_hash: scored.hash(),
         dataset_url: "https://matter.example/datasets/demo-v1".into(),
         holdout: Holdout::BackDated { cutoff_unix: cutoff, scored_commitment: seed("holdout") },
         scoring_rule: RULE_SPEARMAN_TOPK,
@@ -55,7 +56,7 @@ fn demo() {
     println!("  scored {} rows published after it — unreachable during training\n", scored_set.rows.len());
 
     let proposer = SecretKey::from_seed(seed("proposer")).address();
-    let task = demo_task(&train_set, cutoff, proposer);
+    let task = demo_task(&train_set, &scored_set, cutoff, proposer);
     let truth: Vec<i32> = scored_set.rows.iter().map(|r| r.value).collect();
 
     // A swarm: one nano per seed, exactly as a miner's GPU would produce them.

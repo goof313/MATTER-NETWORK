@@ -125,7 +125,22 @@ pub const RULE_SPEARMAN_TOPK: u16 = 1;
 pub struct Task {
     pub epoch: u64,
     pub target_id: Hash32,
+    /// The rows a nano trains on: everything published before the cutoff.
     pub dataset_hash: Hash32,
+    /// The rows a nano is scored on, with their values withheld.
+    ///
+    /// A finding is a list of predictions "in the task's canonical row order",
+    /// and this is that order. Without it a miner has the training rows and
+    /// nothing to predict over, so no finding can be produced and the task
+    /// rewards cannot be earned at all — which was the state of things: a task
+    /// published only its training data, and the demo could score findings only
+    /// because it had generated the scored rows itself.
+    ///
+    /// The values in this set are zero. The real ones are committed to in
+    /// `holdout` and published afterwards in a `RevealHoldout`, so the inputs
+    /// can be handed out freely while the answers stay out of reach until
+    /// submissions close.
+    pub scored_hash: Hash32,
     pub dataset_url: String,
     pub holdout: Holdout,
     pub scoring_rule: u16,
@@ -141,7 +156,7 @@ pub struct Task {
 impl Canonical for Task {
     const TAG: &'static str = "MATTER/TASK";
     fn encode_into(&self, e: &mut Enc) {
-        e.u64(self.epoch).fixed(&self.target_id).fixed(&self.dataset_hash).str(&self.dataset_url);
+        e.u64(self.epoch).fixed(&self.target_id).fixed(&self.dataset_hash).fixed(&self.scored_hash).str(&self.dataset_url);
         match self.holdout {
             Holdout::BackDated { cutoff_unix, scored_commitment } => {
                 e.u8(1).u64(cutoff_unix).fixed(&scored_commitment);
@@ -172,6 +187,7 @@ impl Task {
             epoch: d.u64()?,
             target_id: d.hash32()?,
             dataset_hash: d.hash32()?,
+            scored_hash: d.hash32()?,
             dataset_url: d.str()?,
             holdout: match d.u8()? {
                 1 => Holdout::BackDated { cutoff_unix: d.u64()?, scored_commitment: d.hash32()? },

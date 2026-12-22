@@ -128,6 +128,21 @@ impl Dataset {
     /// Write the dataset in the same CSV form `from_csv` reads, so a node that
     /// posts a task can publish exactly the data the chain commits to. Round
     /// trips bit for bit: the hash of the reloaded dataset is the same.
+    /// The same rows with their values removed.
+    ///
+    /// This is what a task publishes for its scored set. A finding is a list of
+    /// predictions in the task's canonical row order, so miners need those rows
+    /// and must not have their answers: the values are committed to in the task
+    /// and revealed only after submissions close. Zeroing rather than dropping
+    /// the column keeps the row order, which is the thing the predictions and
+    /// the revealed values are both aligned to.
+    pub fn without_values(&self) -> Dataset {
+        Dataset {
+            n_bits: self.n_bits,
+            rows: self.rows.iter().map(|r| Row { value: 0, ..r.clone() }).collect(),
+        }
+    }
+
     pub fn to_csv(&self) -> String {
         let bytes = self.n_bits.div_ceil(8) as usize;
         let mut out = String::from("id,bits_hex,value_q16,published_unix\n");

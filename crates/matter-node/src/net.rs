@@ -170,10 +170,17 @@ impl<K: Kv> NodeChain<K> {
     /// task could only be worked by whoever already had the file on disk.
     pub fn missing_task_dataset(&mut self) -> Option<Hash32> {
         let work = self.mining_work();
-        if self.datasets.has(&work.data_hash) {
+        if !self.datasets.has(&work.data_hash) {
+            return Some(work.data_hash);
+        }
+        // The scored rows too: a miner needs them to predict over, and a node
+        // needs them to check that a revealed holdout has the right length.
+        let epoch = work.height / params::EPOCH_BLOCKS;
+        let scored = State::new(&mut self.kv).task(epoch).map(|t| t.scored_hash)?;
+        if self.datasets.has(&scored) {
             return None;
         }
-        Some(work.data_hash)
+        Some(scored)
     }
 
     /// Direct access to chain state, for the commands that set a chain up
