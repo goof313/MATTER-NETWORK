@@ -546,7 +546,46 @@ pub fn train(data: &Dataset, spec: &NanoSpec, arch_id: u16, hparam_id: u16) -> R
 // every update is a consensus rule, and it should be obvious in the source which
 // order that is. Iterator sugar would hide it.
 #[allow(clippy::needless_range_loop)]
+/// What each stage of the validated schedule produced.
+///
+/// A weights hash tells you two implementations disagree. It does not tell you
+/// where, and "somewhere in twenty-four thousand steps" is not a starting point.
+/// This records the stages a GPU can be checked against one at a time: the split
+/// it drew, the pairs it judges on, every score it gave, and the length it chose.
+/// The first stage that differs is the bug.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Trace {
+    /// Rows held out of the first pass.
+    pub n_val: u32,
+    /// Pairs the stopping rule judges on.
+    pub n_pairs: u32,
+    /// `(steps so far, concordance)` at every evaluation, in order.
+    pub evals: Vec<(u32, i64)>,
+    /// The length pass two was run for.
+    pub best_steps: u32,
+    /// Weights at the end of pass one, before pass two restarts.
+    pub pass1_hash: Hash32,
+}
+
+/// Train, and record what each stage produced. Identical arithmetic to
+/// `train_explicit`; the trace is written alongside and changes nothing.
+pub fn train_traced(data: &Dataset, spec: &NanoSpec, a: Arch, hp: HParams) -> Result<(Weights, Trace), TrainErr> {
+    let mut t = Trace::default();
+    let w = train_inner(data, spec, a, hp, Some(&mut t))?;
+    Ok((w, t))
+}
+
 pub fn train_explicit(data: &Dataset, spec: &NanoSpec, a: Arch, hp: HParams) -> Result<Weights, TrainErr> {
+    train_inner(data, spec, a, hp, None)
+}
+
+fn train_inner(
+    data: &Dataset,
+    spec: &NanoSpec,
+    a: Arch,
+    hp: HParams,
+    mut trace: Option<&mut Trace>,
+) -> Result<Weights, TrainErr> {
     if data.rows.is_empty() {
         return Err(TrainErr::EmptyDataset);
     }
@@ -580,6 +619,9 @@ pub fn train_explicit(data: &Dataset, spec: &NanoSpec, a: Arch, hp: HParams) -> 
         return Err(TrainErr::EmptyDataset);
     }
     let (val, fit) = perm.split_at(n_val);
+    if let Some(t) = trace.as_mut() {
+        t.n_val = n_val as u32;
+    }
 
     // Pass 1: train on `fit`, and every `eval_every` steps ask `val` how the
     // model does on rows it has never seen. Remember the length that answered
@@ -590,6 +632,9 @@ pub fn train_explicit(data: &Dataset, spec: &NanoSpec, a: Arch, hp: HParams) -> 
     let mut best_score = i64::MIN;
     let mut best_steps = hp.eval_every.max(1);
     let pairs = val_pairs(data, val, &spec.seed, VAL_PAIRS);
+    if let Some(t) = trace.as_mut() {
+        t.n_pairs = pairs.len() as u32;
+    }
     // The ceiling is the dataset's, not the schedule's: `hp.steps` is the cap
     // this resolves against rather than the length actually trained.
     let ceiling = resolved_steps(&hp, n);
@@ -600,13 +645,23 @@ pub fn train_explicit(data: &Dataset, spec: &NanoSpec, a: Arch, hp: HParams) -> 
         &hp,
         spec,
         ceiling,
-        Some(Watch { pairs: &pairs, data, best_score: &mut best_score, best_steps: &mut best_steps }),
+        Some(Watch {
+            pairs: &pairs,
+            data,
+            best_score: &mut best_score,
+            best_steps: &mut best_steps,
+            evals: trace.as_mut().map(|t| &mut t.evals),
+        }),
     );
 
     // Pass 2: start again from the same seed and train on every row, including
     // the validation slice, for exactly the length that validated best. Costs
     // one more pass; a nano is ~40 ms against a 60 s block, so that is affordable
     // and it keeps the final model fitted on all the data.
+    if let Some(t) = trace.as_mut() {
+        t.best_steps = best_steps;
+        t.pass1_hash = probe.hash();
+    }
     let mut w = init_weights(spec, a, &hp);
     let all: Vec<u32> = (0..n as u32).collect();
     run_span(data, &all, &mut w, &hp, spec, best_steps, None);
@@ -648,6 +703,11 @@ struct Watch<'a> {
     data: &'a Dataset,
     best_score: &'a mut i64,
     best_steps: &'a mut u32,
+    /// Every evaluation, recorded, when something is tracing. Consensus does not
+    /// read this; it exists so a GPU can be compared stage by stage against the
+    /// reference instead of only at the final hash, which says nothing about
+    /// where two implementations parted company.
+    evals: Option<&'a mut Vec<(u32, i64)>>,
 }
 
 fn val_pairs(data: &Dataset, idx: &[u32], seed: &[u8; 32], want: usize) -> Vec<(u32, u32)> {
@@ -794,6 +854,9 @@ fn run_span(
         if let Some(wa) = watch.as_mut() {
             if hp.eval_every > 0 && (step + 1) % hp.eval_every as usize == 0 {
                 if let Some(score) = val_concordance(w, wa.data, wa.pairs) {
+                    if let Some(ev) = wa.evals.as_mut() {
+                        ev.push((step as u32 + 1, score));
+                    }
                     if score > *wa.best_score {
                         *wa.best_score = score;
                         *wa.best_steps = step as u32 + 1;
