@@ -159,6 +159,28 @@ pub struct NodeChain<K: Kv> {
     datasets: Datasets,
     /// Transactions heard but not yet in a block.
     mempool: HashMap<Hash32, Tx>,
+    /// A block this node takes on trust, and the height it sits at.
+    ///
+    /// Joining the network otherwise means retraining every block from genesis —
+    /// about 40 ms each, so better than five hours at half a million blocks — and
+    /// holding every dataset any task ever used, because a block can only be
+    /// checked against the data it was trained on. That second cost is the
+    /// harder one: it makes joining depend on fetching gigabytes of history
+    /// nobody needs afterwards.
+    ///
+    /// With this set, blocks below that height are applied without retraining.
+    /// Their structure is still checked in full, and that check is not weakened
+    /// by skipping the training: every block commits to its parent, so when the
+    /// block at this height turns out to have the expected id, every ancestor
+    /// leading to it is confirmed to be the one this node was told to expect.
+    /// Verifying one id settles the whole prefix's shape.
+    ///
+    /// What is taken on trust is only that the skipped blocks' training was
+    /// real — that the network validated it when they were new. Everything from
+    /// this height on is verified in full. That is the bargain, and it is the
+    /// operator's to make: `None` by default, and a node that sets it is saying
+    /// it believes this block is in the real chain.
+    assume_valid: Option<(Hash32, u64)>,
     /// What this node believes the time is, when it should not ask the system.
     ///
     /// A block is refused for claiming a time too far ahead of the node's own
@@ -170,11 +192,22 @@ pub struct NodeChain<K: Kv> {
 impl<K: Kv> NodeChain<K> {
     pub fn new(mut kv: K, datasets: Datasets) -> Option<Self> {
         let genesis = State::new(&mut kv).header_at(0)?.id();
-        Some(NodeChain { kv, genesis, datasets, mempool: HashMap::new(), clock: None })
+        Some(NodeChain { kv, genesis, datasets, mempool: HashMap::new(), assume_valid: None, clock: None })
     }
 
     /// The datasets this node holds. The network task serves them to peers and
     /// fills in the ones a task needs.
+    /// Take a block on trust, so joining need not retrain the whole chain.
+    /// See the field's own note for what this does and does not assume.
+    pub fn set_assume_valid(&mut self, at: Option<(Hash32, u64)>) {
+        self.assume_valid = at;
+    }
+
+    /// Whether this block's training may be skipped.
+    fn assumed(&self, h: &BlockHeader) -> bool {
+        matches!(self.assume_valid, Some((_, height)) if h.height < height)
+    }
+
     /// Fix what this node thinks the time is, instead of asking the system.
     pub fn set_clock(&mut self, t: Option<u64>) {
         self.clock = t;
@@ -721,21 +754,49 @@ impl<K: Kv + Send + 'static> ChainView for NodeChain<K> {
             return Err(Reject::Invalid("the block's contents do not match its roots".into()));
         }
 
+        // The block this node was told to expect, where it was told to expect
+        // it. Checked before anything is applied: if the history being offered
+        // is not the one the checkpoint names, the honest thing is to refuse to
+        // advance rather than quietly keep a chain the operator did not ask for.
+        if let Some((want, height)) = self.assume_valid {
+            if b.header.height == height && id != want {
+                return Err(Reject::Invalid(
+                    "a different block sits at the assumed-valid height, so this history is not the one this node trusts"
+                        .into(),
+                ));
+            }
+            // History below the checkpoint has been asserted, so it is not open
+            // to being replaced by a branch this node never verified.
+            if b.header.height < height && b.header.prev != tip {
+                return Err(Reject::Invalid("a competing branch below the assumed-valid height".into()));
+            }
+        }
+
         // Now the expensive part: retrain the nano and see that its weights are
         // the ones the header claims. One training, however many the miner
         // needed. A block on a competing branch is checked exactly as hard as
         // one at the tip — a branch is never believed because it claims work,
         // only because the work is there.
-        let Some(data) = self.datasets.get(&b.header.nano.data_hash) else {
-            // Cannot check it, so will not accept it. Not the peer's fault.
-            return Err(Reject::Orphan);
+        //
+        // Unless this block is below a checkpoint the operator chose to trust,
+        // in which case the header's own hash stands in. Note what is still done
+        // above: the claimed weights must meet the claimed target, and the seed
+        // must be the one this position forces. A skipped block is not an
+        // unchecked one.
+        let weights_hash = if self.assumed(&b.header) {
+            b.header.weights_hash
+        } else {
+            let Some(data) = self.datasets.get(&b.header.nano.data_hash) else {
+                // Cannot check it, so will not accept it. Not the peer's fault.
+                return Err(Reject::Orphan);
+            };
+            let w = train(&data, &b.header.nano, b.header.nano.arch_id, b.header.nano.hparam_id)
+                .map_err(|e| Reject::Invalid(format!("{e:?}")))?;
+            if w.hash() != b.header.weights_hash {
+                return Err(Reject::Invalid("retraining produced different weights".into()));
+            }
+            w.hash()
         };
-        let w = train(&data, &b.header.nano, b.header.nano.arch_id, b.header.nano.hparam_id)
-            .map_err(|e| Reject::Invalid(format!("{e:?}")))?;
-        let weights_hash = w.hash();
-        if weights_hash != b.header.weights_hash {
-            return Err(Reject::Invalid("retraining produced different weights".into()));
-        }
 
         // The ordinary case: it extends what we already have.
         if b.header.prev == tip {

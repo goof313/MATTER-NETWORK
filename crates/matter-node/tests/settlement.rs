@@ -281,3 +281,184 @@ fn a_node_without_the_data_refuses_the_block_rather_than_forking() {
     assert_eq!(chain.state().height(), height, "and the block leaves nothing behind");
     assert!(chain.state().challenge(&f.id()).is_some(), "the challenge is still outstanding");
 }
+
+// ------------------------------------------------------------- joining fast
+//
+// These go through `ChainView::accept_block`, the path a block arrives on from a
+// peer. `accept_own` skips it — it is for a block this node just mined and has
+// therefore already trained — so a test driving `accept_own` would exercise none
+// of the checks below. That distinction is exactly the one that hid three
+// unreachable paths earlier today, so it is worth being explicit about.
+
+use matter_p2p::chain::{ChainView, Reject};
+
+/// A peer's block on the tip, trained honestly.
+fn offer(chain: &mut NodeChain<MemKv>, miner: &Address) -> Result<(), Reject> {
+    let b = build(chain, miner);
+    chain.accept_block(b)
+}
+
+/// The same block, before it is offered, so a test can know its id or spoil it.
+fn build(chain: &mut NodeChain<MemKv>, miner: &Address) -> Block {
+    let (prev, height) = chain.state().tip().unwrap_or(([0u8; 32], 0));
+    let height = height + 1;
+    let task_id = chain.state().task(height / params::EPOCH_BLOCKS).map(|t| t.id()).unwrap_or([0u8; 32]);
+    let difficulty = required_difficulty(&chain.state(), height);
+    let nonce = 7u64;
+    let nano = NanoSpec {
+        task_id,
+        seed: pot_seed(&prev, miner, nonce, &task_id),
+        arch_id: ARCH_FP1024_H16,
+        hparam_id: HP_CONSENSUS,
+        data_hash: datasets().0.hash(),
+        code_version: matter_core::types::TRAINER_CODE_VERSION,
+    };
+    // Trained for real, so the only thing a checkpoint changes is whether the
+    // node bothers to check it.
+    let w = train(&datasets().0, &nano, ARCH_FP1024_H16, HP_CONSENSUS).expect("trains");
+    let header = BlockHeader {
+        version: 1,
+        prev,
+        height,
+        time_unix: NOW + height * 60,
+        epoch: height / params::EPOCH_BLOCKS,
+        task_id,
+        miner: *miner,
+        nonce,
+        nano,
+        weights_hash: w.hash(),
+        tx_root: matter_core::tx_root(&[]),
+        swarm_root: matter_core::swarm_root(&[]),
+        target: target_from_difficulty(difficulty),
+    };
+    Block { header, txs: vec![], swarm: vec![] }
+}
+
+/// Below a trusted checkpoint, a block is applied without retraining.
+///
+/// This is what makes joining practical. Otherwise every block from genesis is
+/// retrained, and the node must hold every dataset any task ever used to do it.
+/// Here the data is thrown away entirely, which a full verifier cannot survive.
+#[test]
+fn below_a_checkpoint_a_block_needs_neither_training_nor_its_data() {
+    let f = genuine(key("honest").address());
+    let (mut chain, _task) = node_with(&f, PAID);
+    let miner = key("blockminer").address();
+    let (_, h) = chain.state().tip().unwrap_or(([0u8; 32], 0));
+
+    // Keep a copy to rebuild from, then take the data away.
+    let train_ds = datasets().0;
+    chain.datasets_mut().forget(&train_ds.hash());
+    assert!(
+        matches!(offer(&mut chain, &miner), Err(Reject::Orphan)),
+        "a full verifier cannot check a block whose data it does not hold"
+    );
+    assert_eq!(chain.state().height(), h);
+
+    chain.set_assume_valid(Some(([0u8; 32], h + 100)));
+    offer(&mut chain, &miner).expect("below the checkpoint, neither training nor data is needed");
+    assert_eq!(chain.state().height(), h + 1);
+}
+
+/// A checkpoint says which history, not merely how far.
+///
+/// Skipping the training is a bargain about work, never about which chain this
+/// is. If the block at the checkpoint height is not the one named, the honest
+/// response is to refuse to advance rather than keep a history the operator
+/// never asked for — otherwise "trust this block" would quietly mean "trust
+/// whatever a peer sends up to this height".
+#[test]
+fn a_checkpoint_refuses_a_history_it_does_not_name() {
+    let f = genuine(key("honest").address());
+    let (mut chain, _task) = node_with(&f, PAID);
+    let miner = key("blockminer").address();
+    let (_, h) = chain.state().tip().unwrap_or(([0u8; 32], 0));
+
+    chain.set_assume_valid(Some((seed("some other block"), h + 1)));
+    let r = offer(&mut chain, &miner);
+    assert!(
+        matches!(&r, Err(Reject::Invalid(why)) if why.contains("assumed-valid")),
+        "a different block at the checkpoint height must stop the sync, got {r:?}"
+    );
+    assert_eq!(chain.state().height(), h, "and nothing is kept");
+}
+
+/// A block *at* the checkpoint height is verified, not assumed.
+///
+/// The boundary is the whole of it. An off-by-one here — `<=` where `<` belongs
+/// — would hand the checkpoint block itself to the trusted prefix, so the one
+/// block whose id is being relied on to confirm every skipped ancestor would
+/// never be checked. The id is named correctly here, so only the boundary is
+/// under test: without the data it must still be refused.
+#[test]
+fn the_checkpoint_block_itself_is_verified() {
+    let f = genuine(key("honest").address());
+    let (mut chain, _task) = node_with(&f, PAID);
+    let miner = key("blockminer").address();
+    let (_, h) = chain.state().tip().unwrap_or(([0u8; 32], 0));
+
+    // Name this very block, at its own height, so the id check passes and only
+    // the boundary decides.
+    let b = build(&mut chain, &miner);
+    assert_eq!(b.header.height, h + 1);
+    chain.set_assume_valid(Some((b.id(), h + 1)));
+    chain.datasets_mut().forget(&datasets().0.hash());
+    let r = chain.accept_block(b);
+    assert!(
+        matches!(r, Err(Reject::Orphan)),
+        "the block the checkpoint names must itself be verified, got {r:?}"
+    );
+    assert_eq!(chain.state().height(), h, "so nothing is applied without the data");
+}
+
+/// Above the checkpoint, training is still checked.
+#[test]
+fn above_the_checkpoint_training_is_still_checked() {
+    let f = genuine(key("honest").address());
+    let (mut chain, _task) = node_with(&f, PAID);
+    let miner = key("blockminer").address();
+    let (_, h) = chain.state().tip().unwrap_or(([0u8; 32], 0));
+
+    chain.set_assume_valid(Some(([0u8; 32], h)));
+    chain.datasets_mut().forget(&datasets().0.hash());
+    assert!(
+        matches!(offer(&mut chain, &miner), Err(Reject::Orphan)),
+        "above the checkpoint the block is verified, not assumed"
+    );
+    assert_eq!(chain.state().height(), h);
+}
+
+/// A checkpoint skips the training and nothing else.
+///
+/// The cheap checks cost a comparison each and rule out a block that could not
+/// be real whatever retraining produced. Skipping them along with the training
+/// would let a peer fill a trusting node's chain with headers that fail on their
+/// own terms — claimed weights that do not meet the claimed target — which is
+/// cheaper to send than to store.
+#[test]
+fn a_trusted_prefix_still_refuses_a_self_refuting_block() {
+    let f = genuine(key("honest").address());
+    let (mut chain, _task) = node_with(&f, PAID);
+    let miner = key("blockminer").address();
+    let (_, h) = chain.state().tip().unwrap_or(([0u8; 32], 0));
+    chain.set_assume_valid(Some(([0u8; 32], h + 100)));
+
+    // Weights that do not meet the block's own target.
+    let mut b = build(&mut chain, &miner);
+    b.header.target = [0u8; 32];
+    let r = chain.accept_block(b);
+    assert!(
+        matches!(&r, Err(Reject::Invalid(why)) if why.contains("do not meet")),
+        "a self-refuting block must be refused below a checkpoint too, got {r:?}"
+    );
+
+    // And a seed that is not the one this position forces.
+    let mut b2 = build(&mut chain, &miner);
+    b2.header.nano.seed = seed("not this position");
+    let r2 = chain.accept_block(b2);
+    assert!(
+        matches!(&r2, Err(Reject::Invalid(why)) if why.contains("seed")),
+        "a nano trained for another slot must be refused too, got {r2:?}"
+    );
+    assert_eq!(chain.state().height(), h, "and nothing is kept");
+}

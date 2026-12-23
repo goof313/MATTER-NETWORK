@@ -739,6 +739,7 @@ async fn run(
     mining: bool,
     swarming: bool,
     rpc: Option<SocketAddr>,
+    assume_valid: Option<(Hash32, u64)>,
 ) -> Result<(), String> {
     let kv = open(dir)?;
     let ds_dir = dir.join("datasets");
@@ -748,7 +749,14 @@ async fn run(
     // Shared: the mining loop trains with it, and the RPC needs it to verify a
     // nonce submitted by an external GPU miner.
     let shared_datasets = Arc::new(Mutex::new(Datasets::new(ds_dir, matter_train::synth::BITS)));
-    let chain = NodeChain::new(kv, datasets).ok_or("this chain has no genesis block")?;
+    let mut chain = NodeChain::new(kv, datasets).ok_or("this chain has no genesis block")?;
+    if let Some((id, h)) = assume_valid {
+        chain.set_assume_valid(Some((id, h)));
+        println!("Taking block {} at height {h} on trust: blocks below it are applied", hex(&id));
+        println!("without retraining, and their datasets are never fetched. Everything from");
+        println!("that height on is verified in full. If a different block turns up there,");
+        println!("this node stops rather than keep a history it was not told to expect.");
+    }
     let (tip, height) = ChainView::tip(&chain);
     println!("Starting at height {height}, tip {}", hex(&tip));
 
@@ -926,7 +934,29 @@ fn main() {
                 None => Some("127.0.0.1:30334".parse().unwrap()),
             };
             let rt = tokio::runtime::Runtime::new().expect("runtime");
-            rt.block_on(run(&d, listen, seeds, lan, mining, swarming, rpc))
+            // Joining without retraining the whole chain. Both parts are
+            // required together: a height alone would mean trusting whatever a
+            // peer put there, which is the one thing this must not mean.
+            let assume_valid = match (flag("--assume-valid"), flag("--assume-height")) {
+                (Some(id), Some(h)) => {
+                    let id32: Option<Hash32> =
+                        matter_core::hash::unhex(&id).and_then(|v| v.try_into().ok());
+                    match (id32, h.parse::<u64>()) {
+                        (Some(id), Ok(h)) => Some((id, h)),
+                        _ => {
+                            eprintln!("--assume-valid takes a 32-byte block id in hex, --assume-height a number");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                (None, None) => None,
+                _ => {
+                    eprintln!("--assume-valid and --assume-height are given together or not at all:");
+                    eprintln!("a height on its own would mean trusting whatever a peer puts there.");
+                    std::process::exit(2);
+                }
+            };
+            rt.block_on(run(&d, listen, seeds, lan, mining, swarming, rpc, assume_valid))
         }
         _ => {
             eprintln!("usage:");
