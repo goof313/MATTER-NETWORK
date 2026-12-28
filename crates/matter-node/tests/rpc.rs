@@ -347,3 +347,113 @@ async fn rubbish_blocks_are_refused_without_training() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---------------------------------------------------------------- browsers
+
+/// Like `request`, but sends extra headers and returns the raw response head, so
+/// a test can see exactly what a browser would see.
+async fn request_raw(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&str>) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut sock = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len()));
+    }
+    req.push_str("\r\n");
+    if let Some(b) = body {
+        req.push_str(b);
+    }
+    sock.write_all(req.as_bytes()).await.expect("write");
+    let mut raw = String::new();
+    sock.read_to_string(&mut raw).await.expect("read");
+    let status: u16 = raw.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let head = raw.split("\r\n\r\n").next().unwrap_or("").to_string();
+    (status, head)
+}
+
+fn header_value(head: &str, name: &str) -> Option<String> {
+    head.lines().skip(1).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+    })
+}
+
+/// A page on the website reads the node from the visitor's browser, and a
+/// browser only allows that if the node says so. Until the node did, every
+/// read from the website failed in a way that looked like a node that was down.
+/// Reading is open to every site; sending a signed transaction is open to the
+/// project's own sites; nothing else that writes is open to any browser.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn browsers_may_read_and_only_our_sites_may_send() {
+    let (rpc, _sk, dir) = start("cors").await;
+
+    // Reads: any origin.
+    for origin in ["https://lifecompute.ai", "https://example.org"] {
+        let (code, head) = request_raw(rpc, "GET", "/v1/status", &[("Origin", origin)], None).await;
+        assert_eq!(code, 200);
+        assert_eq!(header_value(&head, "access-control-allow-origin").as_deref(), Some("*"), "{origin} may read");
+    }
+
+    // The preflight for sending: allowed for our sites, with Chrome's private-network answer.
+    for origin in [
+        "https://lifecompute.ai",
+        "https://www.lifecompute.ai",
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
+        "https://lifecompute-site.pages.dev",
+        "https://a1b2c3d4.lifecompute-site.pages.dev",
+        "https://v46-preview.lifecompute-site.pages.dev",
+    ] {
+        let h = [("Origin", origin), ("Access-Control-Request-Method", "POST"), ("Access-Control-Request-Private-Network", "true")];
+        let (code, head) = request_raw(rpc, "OPTIONS", "/v1/tx", &h, None).await;
+        assert_eq!(code, 204, "{origin}");
+        assert_eq!(header_value(&head, "access-control-allow-origin").as_deref(), Some(origin), "{origin} may send");
+        assert!(header_value(&head, "access-control-allow-methods").unwrap().contains("POST"));
+        assert_eq!(header_value(&head, "access-control-allow-headers").as_deref(), Some("content-type"));
+        assert_eq!(header_value(&head, "access-control-allow-private-network").as_deref(), Some("true"));
+    }
+
+    // ...and refused for everyone else, including look-alikes.
+    for origin in [
+        "https://example.org",
+        "http://lifecompute.ai",
+        "https://lifecompute.ai.evil.example",
+        "https://evil.example/lifecompute.ai",
+        "https://evil.com.lifecompute-site.pages.dev",
+        "https://lifecompute-site.pages.dev.evil.example",
+        "https://.lifecompute-site.pages.dev",
+        "null",
+    ] {
+        let h = [("Origin", origin), ("Access-Control-Request-Method", "POST")];
+        let (code, head) = request_raw(rpc, "OPTIONS", "/v1/tx", &h, None).await;
+        assert_eq!(code, 204, "{origin}");
+        assert_eq!(header_value(&head, "access-control-allow-origin"), None, "{origin} must not be allowed to send");
+    }
+
+    // The sending itself: the response carries the answer for a listed site only,
+    // and it carries it on errors too, because the page has to read the reason.
+    let bad = "{\"hex\":\"zzzz\"}";
+    let (code, head) = request_raw(rpc, "POST", "/v1/tx", &[("Origin", "https://lifecompute.ai")], Some(bad)).await;
+    assert_eq!(code, 400);
+    assert_eq!(header_value(&head, "access-control-allow-origin").as_deref(), Some("https://lifecompute.ai"));
+    let (_, head) = request_raw(rpc, "POST", "/v1/tx", &[("Origin", "https://example.org")], Some(bad)).await;
+    assert_eq!(header_value(&head, "access-control-allow-origin"), None);
+
+    // Blocks and mined work are not for browsers: no permission, from anyone.
+    for path in ["/v1/submit", "/v1/submit-work"] {
+        let h = [("Origin", "https://lifecompute.ai"), ("Access-Control-Request-Method", "POST")];
+        let (_, head) = request_raw(rpc, "OPTIONS", path, &h, None).await;
+        let methods = header_value(&head, "access-control-allow-methods").unwrap_or_default();
+        assert!(!methods.contains("POST"), "{path} must not be open to a browser's POST: {methods}");
+        let (_, head) = request_raw(rpc, "POST", path, &[("Origin", "https://lifecompute.ai")], Some(bad)).await;
+        assert_eq!(header_value(&head, "access-control-allow-origin"), None, "{path}");
+    }
+
+    // A program on this machine sends no Origin and is not affected: it still works.
+    let (code, _) = request(rpc, "POST", "/v1/tx", Some(bad)).await;
+    assert_eq!(code, 400, "a local tool still reaches /v1/tx");
+    std::fs::remove_dir_all(&dir).ok();
+}
