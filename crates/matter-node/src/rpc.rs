@@ -17,7 +17,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -87,13 +87,68 @@ pub async fn serve(
     datasets: Arc<Mutex<crate::Datasets>>,
 ) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(svc, best, datasets)).await
+    axum::serve(listener, with_cors(router(svc, best, datasets))).await
 }
 
-/// The website is served from somewhere else, so browsers need to be told this
-/// is allowed. Reads only: anything that writes is a localhost affair.
-fn allow_reading_from_a_browser(mut r: Response) -> Response {
-    r.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+/// Which sites' pages may hand this node a signed transaction.
+///
+/// Reading is open to every site (see [`with_cors`]); writing is not. The one
+/// write a web page is allowed to make is `POST /v1/tx`, because a transaction
+/// arrives already signed: all a page can do with it is pass on something the
+/// wallet's owner chose to sign, and it cannot forge one. Blocks and mined work
+/// (`/v1/submit`, `/v1/submit-work`) stay out of reach of browsers entirely.
+const TX_SITES: &[&str] = &[
+    "https://lifecompute.ai",
+    "https://www.lifecompute.ai",
+    // The site served from a developer's own machine.
+    "http://localhost:8080",
+    "http://127.0.0.1:8080",
+];
+
+/// A Cloudflare Pages preview of the site: `https://<one label>.lifecompute-site.pages.dev`.
+/// One label of letters, digits and hyphens, so nothing can sneak in with dots.
+fn is_site_preview(origin: &str) -> bool {
+    let Some(host) = origin.strip_prefix("https://") else { return false };
+    if host == "lifecompute-site.pages.dev" {
+        return true;
+    }
+    host.strip_suffix(".lifecompute-site.pages.dev")
+        .is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+fn site_may_send(origin: &str) -> bool {
+    TX_SITES.contains(&origin) || is_site_preview(origin)
+}
+
+fn set(r: &mut Response, name: header::HeaderName, value: &str) {
+    if let Ok(v) = HeaderValue::from_str(value) {
+        r.headers_mut().insert(name, v);
+    }
+}
+
+/// Answer a browser's preflight, the question it asks before a cross-origin
+/// request that is not a plain read. Also answers Chrome's extra question when a
+/// public site reaches for a private address (`Access-Control-Request-Private-Network`).
+fn preflight(path: &str, origin: Option<&str>) -> Response {
+    let mut r = StatusCode::NO_CONTENT.into_response();
+    if path == "/v1/tx" {
+        // Only the listed sites may even ask to send.
+        if let Some(o) = origin.filter(|o| site_may_send(o)) {
+            set(&mut r, header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+            set(&mut r, header::ACCESS_CONTROL_ALLOW_METHODS, "POST, OPTIONS");
+            set(&mut r, header::ACCESS_CONTROL_ALLOW_HEADERS, "content-type");
+            set(&mut r, header::ACCESS_CONTROL_MAX_AGE, "600");
+            set(&mut r, header::VARY, "origin");
+            r.headers_mut().insert("access-control-allow-private-network", HeaderValue::from_static("true"));
+        }
+    } else {
+        // Reads: any site, GET only. Anything else on any other path gets no
+        // permission, so a preflight for a POST there fails in the browser.
+        set(&mut r, header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+        set(&mut r, header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS");
+        set(&mut r, header::ACCESS_CONTROL_MAX_AGE, "600");
+        r.headers_mut().insert("access-control-allow-private-network", HeaderValue::from_static("true"));
+    }
     r
 }
 
@@ -326,10 +381,35 @@ async fn submit_tx(State(api): State<Api>, Json(body): Json<HexBody>) -> ApiResu
     }
 }
 
-/// Wrap every response so a browser on another origin can read it.
+/// Tell browsers on other origins what they may do.
+///
+/// The website is served from somewhere else, so without this a browser refuses
+/// to let its pages read a node at all, and the dashboard and the wallet pages
+/// see a refused request that looks exactly like a node that is down.
+///
+/// - **Reads** (`GET`) are open to every site.
+/// - **`POST /v1/tx`** is open to the sites in [`TX_SITES`], with a preflight.
+/// - **Everything else that writes** gets no permission, so a browser cannot
+///   make it, from any site. A program on this machine is not a browser and is
+///   not affected.
 pub fn with_cors(app: Router) -> Router {
     app.layer(axum::middleware::from_fn(|req: axum::extract::Request, next: axum::middleware::Next| async move {
-        allow_reading_from_a_browser(next.run(req).await)
+        let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let path = req.uri().path().to_owned();
+        let method = req.method().clone();
+        if method == Method::OPTIONS {
+            return preflight(&path, origin.as_deref());
+        }
+        let mut r = next.run(req).await;
+        if method == Method::GET || method == Method::HEAD {
+            set(&mut r, header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+        } else if method == Method::POST && path == "/v1/tx" {
+            if let Some(o) = origin.as_deref().filter(|o| site_may_send(o)) {
+                set(&mut r, header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+                set(&mut r, header::VARY, "origin");
+            }
+        }
+        r
     }))
 }
 
